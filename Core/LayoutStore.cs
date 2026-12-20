@@ -1,12 +1,12 @@
 using System.Numerics;
 using System.Text.Json;
 
-namespace PrinceWM.Core;
+namespace LaptopedWM.Core;
 
 internal static class LayoutStore
 {
     private static readonly string Dir =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PrinceWM");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LaptopedWM");
     private static readonly string FilePath = Path.Combine(Dir, "layout.json");
 
     public static Dictionary<string, Vector2> Load()

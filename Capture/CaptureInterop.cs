@@ -3,7 +3,7 @@ using Windows.Graphics.Capture;
 using Windows.Graphics.DirectX.Direct3D11;
 using WinRT;
 
-namespace PrinceWM.Capture;
+namespace LaptopedWM.Capture;
 
 internal static class CaptureInterop
 {

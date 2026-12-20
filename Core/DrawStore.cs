@@ -1,11 +1,11 @@
 using System.Text.Json;
 
-namespace PrinceWM.Core;
+namespace LaptopedWM.Core;
 
 internal static class DrawStore
 {
     private static readonly string Dir =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PrinceWM");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LaptopedWM");
     private static readonly string FilePath = Path.Combine(Dir, "drawings.json");
 
     public static List<Stroke> Load()

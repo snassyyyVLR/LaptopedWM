@@ -1,6 +1,6 @@
 using System.Numerics;
 
-namespace PrinceWM.Core;
+namespace LaptopedWM.Core;
 
 internal enum StrokeKind { Free, Line, Rect, Ellipse }
 

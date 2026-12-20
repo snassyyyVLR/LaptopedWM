@@ -1,7 +1,7 @@
 using System.Windows.Forms;
-using PrinceWM.Core;
+using LaptopedWM.Core;
 
-namespace PrinceWM;
+namespace LaptopedWM;
 
 internal static class Program
 {
@@ -9,6 +9,7 @@ internal static class Program
     private static void Main()
     {
         ApplicationConfiguration.Initialize();
+        LegacyDataMigration.Run();
 
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, e) => Log.Ex("UI ThreadException", e.Exception);

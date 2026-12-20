@@ -1,11 +1,11 @@
 using System.Text.Json;
 
-namespace PrinceWM.Core;
+namespace LaptopedWM.Core;
 
 internal static class WorkspaceStore
 {
     private static readonly string Dir =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PrinceWM", "workspaces");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LaptopedWM", "workspaces");
 
     public static List<Workspace> Load()
     {

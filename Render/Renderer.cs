@@ -1,5 +1,5 @@
 using System.Numerics;
-using PrinceWM.Core;
+using LaptopedWM.Core;
 using Vortice.Direct2D1;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
@@ -12,7 +12,7 @@ using DcAlphaMode = Vortice.DCommon.AlphaMode;
 using FontStyle = Vortice.DirectWrite.FontStyle;
 using FeatureLevel = Vortice.Direct3D.FeatureLevel;
 
-namespace PrinceWM.Render;
+namespace LaptopedWM.Render;
 
 internal sealed class Renderer : IDisposable
 {
@@ -258,6 +258,60 @@ internal sealed class Renderer : IDisposable
 
     public Func<WindowItem, ID2D1Bitmap?>? SnapshotProvider;
 
+    private readonly List<(int slot, System.Drawing.RectangleF rect)> _bookmarkRects = new();
+    public IReadOnlyList<(int slot, System.Drawing.RectangleF rect)> BookmarkRects => _bookmarkRects;
+    public System.Drawing.RectangleF BookmarkAddRect { get; private set; }
+
+    private void DrawBookmarkBar(IReadOnlyList<int>? slots, float opacity)
+    {
+        _bookmarkRects.Clear();
+        BookmarkAddRect = default;
+        if (slots == null || opacity <= 0.01f) return;
+
+        float x = 22f;
+        float y = _safeTop + 58f;
+        const float h = 28f, gap = 8f, padX = 12f;
+
+        void DrawPill(string text, bool accent, Action<System.Drawing.RectangleF> store)
+        {
+            using var layout = _dwrite.CreateTextLayout(text, _titleFormat, 2000f, 100f);
+            float w = layout.Metrics.Width + padX * 2f;
+            var pill = new Rect(x, y, w, h);
+            var rect = new System.Drawing.RectangleF(x, y, w, h);
+            store(rect);
+            var rr = new RoundedRectangle { Rect = pill, RadiusX = h * 0.5f, RadiusY = h * 0.5f };
+            if (accent)
+            {
+                SetDyn(_theme.Accent, 0.22f * opacity);
+                _d2d.FillRoundedRectangle(rr, _dyn);
+                _borderSel.Opacity = opacity;
+                _d2d.DrawRoundedRectangle(rr, _borderSel, 1.2f);
+                _borderSel.Opacity = 1f;
+                _text.Opacity = opacity;
+                _d2d.DrawText(text, _titleFormat, pill, _text, DrawTextOptions.None);
+                _text.Opacity = 1f;
+            }
+            else
+            {
+                _badgeBg.Opacity = 0.82f * opacity;
+                _d2d.FillRoundedRectangle(rr, _badgeBg);
+                _badgeBg.Opacity = 1f;
+                _noteEdge.Opacity = opacity;
+                _d2d.DrawRoundedRectangle(rr, _noteEdge, 1.1f);
+                _noteEdge.Opacity = 1f;
+                _textDim.Opacity = opacity;
+                _d2d.DrawText(text, _titleFormat, pill, _textDim, DrawTextOptions.None);
+                _textDim.Opacity = 1f;
+            }
+            x += w + gap;
+        }
+
+        foreach (int slot in slots)
+            DrawPill($"★ {slot}", accent: true, r => _bookmarkRects.Add((slot, r)));
+
+        DrawPill("+ Bookmark", accent: false, r => BookmarkAddRect = r);
+    }
+
     public void Render(Camera camera, IReadOnlyList<WindowItem> items, int selectedIndex,
         Func<IntPtr, ID2D1Bitmap?> bitmapProvider, float commitFade = 0f, float globalOpacity = 1f,
         ID2D1Bitmap? wallpaper = null, int hoverIndex = -1, bool hoverClose = false, float dt = 0f,
@@ -266,7 +320,7 @@ internal sealed class Renderer : IDisposable
         int snapTargetIndex = -1,
         IReadOnlyList<Workspace>? workspaces = null,
         Vector2? connectFrom = null, Vector2? connectTo = null, float tintFade = 1f,
-        IReadOnlyList<GhostTile>? ghosts = null)
+        IReadOnlyList<GhostTile>? ghosts = null, IReadOnlyList<int>? bookmarkSlots = null)
     {
         StepHoverSprings(items, hoverIndex, commitFade, dt);
         if (draw != null) StepButtonSprings(draw, dt);
@@ -338,6 +392,7 @@ internal sealed class Renderer : IDisposable
         if (pins != null && pins.Count > 0)
             DrawPinChrome(camera, pins, hoverPinIndex, hoverPinClose, (1f - commitFade) * globalOpacity);
         DrawOverlayText(items, selectedIndex, (1f - commitFade) * globalOpacity);
+        DrawBookmarkBar(bookmarkSlots, (1f - commitFade) * globalOpacity);
         DrawArrow((1f - commitFade) * globalOpacity);
         if (draw != null) DrawToolbar(draw, (1f - commitFade) * globalOpacity);
 
@@ -1245,7 +1300,7 @@ internal sealed class Renderer : IDisposable
                     new Rect(0, _safeTop + 22f, _width, 30f), _text, DrawTextOptions.Clip);
 
             if (_theme.ShowHints)
-                _d2d.DrawText("drag pan · scroll zoom · W overview · click/Enter switch · right-click for notes & images · drag pins to move · X to remove · Esc",
+                _d2d.DrawText("drag / 2-finger scroll pan · pinch or Ctrl+wheel zoom · 4-finger swipe focus · Home · W overview · 1-4 bookmarks · click + Bookmark to save · click/Enter switch · Esc",
                     _hintFormat, new Rect(0, _height - _safeBottom - 34f, _width, 24f), _textDim, DrawTextOptions.Clip);
         }
 

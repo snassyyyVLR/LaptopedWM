@@ -1,12 +1,12 @@
 using System.Numerics;
 using System.Text.Json;
 
-namespace PrinceWM.Core;
+namespace LaptopedWM.Core;
 
 internal static class SizeStore
 {
     private static readonly string Dir =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PrinceWM");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LaptopedWM");
     private static readonly string FilePath = Path.Combine(Dir, "sizes.json");
 
     public static Dictionary<string, Vector2> Load()

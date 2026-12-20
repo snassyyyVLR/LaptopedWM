@@ -1,14 +1,14 @@
 using System.Diagnostics;
 using System.Numerics;
 using System.Windows.Forms;
-using PrinceWM.Capture;
-using PrinceWM.Core;
-using PrinceWM.Native;
-using PrinceWM.Render;
+using LaptopedWM.Capture;
+using LaptopedWM.Core;
+using LaptopedWM.Native;
+using LaptopedWM.Render;
 
-namespace PrinceWM;
+namespace LaptopedWM;
 
-internal sealed class OverlayForm : Form
+internal sealed partial class OverlayForm : Form
 {
     private readonly AltTabHook _hook;
     private readonly Camera _camera = new();
@@ -101,10 +101,23 @@ internal sealed class OverlayForm : Form
     private readonly NativeMethods.WinEventDelegate _foreProc;
     private IntPtr _foreHook;
 
+    private TouchpadRawInput? _touchpadRaw;
+    private readonly System.Windows.Forms.Timer _swipeDismissTimer = new() { Interval = 25 };
+    private bool _swipeSwitching;
+    private long _swipeBeginTicks;
+
+    private const int WM_KEYDOWN = 0x0100;
+    private const int WM_KEYUP = 0x0101;
+
     private void OnForegroundChanged(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild,
     uint thread, uint time)
     {
         if (idObject != NativeMethods.OBJID_WINDOW || hwnd == IntPtr.Zero) return;
+
+        // Explorer's own 3-finger Task View / switcher can appear over our overlay after a swipe.
+        if (_swipeSwitching && IsShellOverlayWindow(hwnd))
+            DismissExplorerSwitcher(hwnd);
+
         if (_open) return;
         IntPtr root = NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT);
         if (root == IntPtr.Zero) return;
@@ -153,7 +166,7 @@ internal sealed class OverlayForm : Form
         DoubleBuffered = false;
 
         TopMost = true;
-        Text = "PrinceWM";
+        Text = "LaptopedWM";
         KeyPreview = true;
 
         var appIcon = LoadAppIcon();
@@ -166,13 +179,26 @@ internal sealed class OverlayForm : Form
         UpdateStyles();
 
         Application.Idle += OnIdle;
+        Application.ApplicationExit += OnApplicationExit;
 
         _hook = new AltTabHook { SummonMods = AppTheme.SummonMods, SummonKey = AppTheme.SummonKey };
         ApplyHotkeys();
 
-        _hook.AltTabPressed += shift => PostToUi(() => OnAltTab(shift));
+        _hook.AltTabPressed += shift => PostToUi(() =>
+        {
+            // A 3-finger swipe is handled by the raw touchpad tracker; ignore a duplicate
+            // injected Alt+Tab from the shell while that swipe is driving the overlay.
+            if (_swipeSwitching) return;
+            OnAltTab(shift);
+        });
         _hook.NavPressed += (key, shift) => PostToUi(() => OnNav(key, shift));
         _hook.ScreenshotKey += () => PostToUi(TakeScreenshot);
+        _hook.OverviewPressed += () => PostToUi(OnOverview);
+        _hook.HomeTogglePressed += () => PostToUi(OnTouchpadHomeToggle);
+        _hook.FocusNearestPressed += dir => PostToUi(() => OnTouchpadFocusNearest(dir));
+        InitializeTouchpad();
+        InitializeRawTouchpad();
+        ApplySystemTouchpadTakeover();
 
         _foreProc = OnForegroundChanged;
         _foreHook = NativeMethods.SetWinEventHook(
@@ -184,13 +210,13 @@ internal sealed class OverlayForm : Form
         _focusTimer.Tick += (_, _) => FocusCaptureTick();
 
         var menu = new ContextMenuStrip();
-        menu.Items.Add("PrinceWM").Enabled = false;
+        menu.Items.Add("LaptopedWM").Enabled = false;
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit", null, (_, _) => Application.Exit());
         _tray = new NotifyIcon
         {
             Icon = appIcon ?? System.Drawing.SystemIcons.Application,
-            Text = "PrinceWM - Alt+Tab canvas",
+            Text = "LaptopedWM - Alt+Tab canvas",
             Visible = true,
             ContextMenuStrip = menu,
         };
@@ -214,9 +240,9 @@ internal sealed class OverlayForm : Form
 
         var page = new TaskDialogPage
         {
-            Caption = "PrinceWM",
+            Caption = "LaptopedWM",
             Heading = $"Update available: {tag}",
-            Text = "A newer version of PrinceWM is available on GitHub.",
+            Text = "A newer version of LaptopedWM is available on GitHub.",
             Icon = TaskDialogIcon.Information,
             Verification = new TaskDialogVerificationCheckBox("Don't notify me about updates again"),
         };
@@ -640,6 +666,8 @@ internal sealed class OverlayForm : Form
         bool hasImg = false;
         try { hasImg = Clipboard.ContainsImage(); } catch { }
         paste.Enabled = hasImg;
+        menu.Items.Add(new ToolStripSeparator());
+        AddBookmarkSaveItems(menu);
         menu.Show(this, p);
     }
 
@@ -1006,6 +1034,7 @@ internal sealed class OverlayForm : Form
         _open = true;
         _warmup = 0.7f;
         _hook.OverlayOpen = true;
+        SetTouchpadActive(true);
     }
 
     private void StealForeground()
@@ -1051,10 +1080,11 @@ internal sealed class OverlayForm : Form
 
     private static void SendCleanEscape()
     {
-        NativeMethods.keybd_event((byte)NativeMethods.VK_MENU, 0, NativeMethods.KEYEVENTF_KEYUP, UIntPtr.Zero);
-        NativeMethods.keybd_event((byte)NativeMethods.VK_ESCAPE, 0, 0, UIntPtr.Zero);
-        NativeMethods.keybd_event((byte)NativeMethods.VK_ESCAPE, 0, NativeMethods.KEYEVENTF_KEYUP, UIntPtr.Zero);
-        NativeMethods.keybd_event((byte)NativeMethods.VK_MENU, 0, 0, UIntPtr.Zero);
+        var tag = (UIntPtr)NativeMethods.OwnInjectedTag;
+        NativeMethods.keybd_event((byte)NativeMethods.VK_MENU, 0, NativeMethods.KEYEVENTF_KEYUP, tag);
+        NativeMethods.keybd_event((byte)NativeMethods.VK_ESCAPE, 0, 0, tag);
+        NativeMethods.keybd_event((byte)NativeMethods.VK_ESCAPE, 0, NativeMethods.KEYEVENTF_KEYUP, tag);
+        NativeMethods.keybd_event((byte)NativeMethods.VK_MENU, 0, 0, tag);
     }
 
     private static void BumpMru(IntPtr hwnd)
@@ -1282,6 +1312,7 @@ internal sealed class OverlayForm : Form
         {
             _renderer?.ApplyTheme(AppTheme); ApplyTunables(); SyncWallpaper(true);
             ApplyHotkeys();
+            ApplySystemTouchpadTakeover();
             if (!AppTheme.ShowPaintButton) { _draw.Active = false; _drawing = null; }
         };
         _settings.RearrangeRequested += RearrangeAll;
@@ -1291,6 +1322,8 @@ internal sealed class OverlayForm : Form
 
     private void HideOverlay()
     {
+        StopSwipeSwitching();
+        SetTouchpadActive(false);
         if (_settings != null && !_settings.IsDisposed) { _settings.Close(); _settings = null; }
         _open = false;
         _committing = false;
@@ -1365,10 +1398,248 @@ internal sealed class OverlayForm : Form
 
             Core.Log.Write($"EX OpenCanvas: {ex}");
             CloseOverlay(false);
-            _tray.BalloonTipTitle = "PrinceWM error";
+            _tray.BalloonTipTitle = "LaptopedWM error";
             _tray.BalloonTipText = ex.Message;
             _tray.ShowBalloonTip(4000);
         }
+    }
+
+    private void InitializeRawTouchpad()
+    {
+        try
+        {
+            var raw = new TouchpadRawInput();
+            _touchpadRaw = raw;
+            TouchpadDebug.Write($"InitializeRawTouchpad: available={raw.IsAvailable}");
+
+            raw.SwitchApps += back => PostToUi(() => OnSwipeSwitchApps(back));
+            raw.Step += back => PostToUi(() => OnSwipeStep(back));
+            raw.Commit += () => PostToUi(OnSwipeCommit);
+            raw.Cancel += () => PostToUi(OnSwipeCancel);
+            raw.SwipeUp += () => PostToUi(OnSwipeUp);
+            raw.SwipeDown += () => PostToUi(OnSwipeDown);
+            raw.FourSwipe += dir => PostToUi(() => OnRawFourSwipe(dir));
+            raw.FourTap += () => PostToUi(OnRawFourTap);
+
+            _swipeDismissTimer.Tick += SwipeDismissTick;
+        }
+        catch (Exception ex)
+        {
+            Core.Log.Ex("InitializeRawTouchpad", ex);
+            _touchpadRaw = null;
+        }
+    }
+
+    private void OnApplicationExit(object? sender, EventArgs e)
+    {
+        try { SystemTouchpadSettings.Restore(); }
+        catch (Exception ex) { Core.Log.Ex("OnApplicationExit", ex); }
+    }
+
+    private void ApplySystemTouchpadTakeover()
+    {
+        bool takeover = AppTheme.TrackpadEnabled && AppTheme.TakeOverSystemTouchpadGestures;
+        if (_touchpadRaw != null) _touchpadRaw.TakeOverSystemGestures = takeover;
+        SystemTouchpadSettings.ApplyTakeover(takeover);
+    }
+
+    private void DisposeRawTouchpad()
+    {
+        StopSwipeSwitching();
+        _swipeDismissTimer.Tick -= SwipeDismissTick;
+        _swipeDismissTimer.Dispose();
+        var raw = _touchpadRaw;
+        _touchpadRaw = null;
+        try { raw?.Dispose(); }
+        catch (Exception ex) { Core.Log.Ex("DisposeRawTouchpad", ex); }
+    }
+
+    private void StartSwipeSwitching()
+    {
+        _swipeSwitching = true;
+        _swipeBeginTicks = Environment.TickCount64;
+        if (!_swipeDismissTimer.Enabled) _swipeDismissTimer.Start();
+    }
+
+    private void StopSwipeSwitching()
+    {
+        _swipeSwitching = false;
+        if (_swipeDismissTimer.Enabled) _swipeDismissTimer.Stop();
+    }
+
+    /// <summary>
+    /// Shell surfaces that a touchpad gesture can open beside our overlay: Explorer's task
+    /// switcher (MultitaskingViewFrame) and the CoreWindow-hosted Task View / notification
+    /// surface. While our swipe owns the gesture, these are closed again with direct Escape
+    /// messages (not a global key injection, so the hook and other apps never see it).
+    /// </summary>
+    private static bool IsShellOverlayWindow(IntPtr hwnd) =>
+        NativeMethods.WindowClass(hwnd) is "MultitaskingViewFrame" or "Windows.UI.Core.CoreWindow";
+
+    private static void DismissExplorerSwitcher(IntPtr? only = null)
+    {
+        try
+        {
+            IntPtr target = only ?? NativeMethods.GetForegroundWindow();
+            if (target == IntPtr.Zero) return;
+            if (!IsShellOverlayWindow(target)) return;
+            NativeMethods.PostMessage(target, WM_KEYDOWN, (IntPtr)NativeMethods.VK_ESCAPE, IntPtr.Zero);
+            NativeMethods.PostMessage(target, WM_KEYUP, (IntPtr)NativeMethods.VK_ESCAPE, IntPtr.Zero);
+        }
+        catch (Exception ex) { Core.Log.Ex("DismissExplorerSwitcher", ex); }
+    }
+
+    private void SwipeDismissTick(object? sender, EventArgs e)
+    {
+        if (!_swipeSwitching) { _swipeDismissTimer.Stop(); return; }
+        try
+        {
+            IntPtr fg = NativeMethods.GetForegroundWindow();
+            if (fg != IntPtr.Zero && IsShellOverlayWindow(fg))
+            {
+                DismissExplorerSwitcher(fg);
+                return;
+            }
+
+            if (_open && !_committing && fg != Handle)
+            {
+                StealForeground();
+                Activate();
+                BringToFront();
+            }
+
+            if (Environment.TickCount64 - _swipeBeginTicks > 2000)
+                StopSwipeSwitching();
+        }
+        catch (Exception ex)
+        {
+            Core.Log.Ex("SwipeDismissTick", ex);
+            StopSwipeSwitching();
+        }
+    }
+
+    private void OnSwipeSwitchApps(bool back)
+    {
+        if (_committing) return;
+        StartSwipeSwitching();
+        DismissExplorerSwitcher();
+        if (!_open) OnAltTab(false);
+        if (_open) CycleSelection(back);
+    }
+
+    private void OnSwipeStep(bool back)
+    {
+        if (!_open || _committing) return;
+        CycleSelection(back);
+    }
+
+    private void OnSwipeCommit()
+    {
+        if (!_swipeSwitching) return;
+        StopSwipeSwitching();
+        if (!_open || _committing) return;
+        if (_selected >= 0) BeginCommit(_selected);
+        else CloseOverlay(false);
+    }
+
+    private void OnSwipeCancel()
+    {
+        if (!_swipeSwitching) return;
+        StopSwipeSwitching();
+        if (_open) CloseOverlay(false);
+    }
+
+    private void OnSwipeUp()
+    {
+        if (_committing) return;
+
+        // Closed: three-finger swipe up replaces Task View with LaptopedWM's overview (matching
+        // the Windows "Task View" gesture). If the shell's Task View still appears, the swipe
+        // dismissal timer closes it with Escape and brings the overlay back.
+        if (!_open)
+        {
+            StartSwipeSwitching();
+            OnAltTab(false);
+            if (_open) ToggleOverview();
+            return;
+        }
+
+        if (_editingPin != null) return;
+        ToggleOverview();
+    }
+
+    private void OnSwipeDown()
+    {
+        if (_committing) return;
+        if (!_open)
+        {
+            // Windows' native 3-finger slide is disabled during takeover, so keep "swipe down =
+            // Show Desktop" working ourselves.
+            if (AppTheme.TrackpadEnabled && AppTheme.TakeOverSystemTouchpadGestures)
+                ToggleShowDesktop();
+            return;
+        }
+        if (_editingPin != null) return;
+        ToggleHome();
+    }
+
+    private static void ToggleShowDesktop()
+    {
+        try
+        {
+            var tag = (UIntPtr)NativeMethods.OwnInjectedTag;
+            NativeMethods.keybd_event((byte)NativeMethods.VK_LWIN, 0, 0, tag);
+            NativeMethods.keybd_event((byte)NativeMethods.VK_D, 0, 0, tag);
+            NativeMethods.keybd_event((byte)NativeMethods.VK_D, 0, NativeMethods.KEYEVENTF_KEYUP, tag);
+            NativeMethods.keybd_event((byte)NativeMethods.VK_LWIN, 0, NativeMethods.KEYEVENTF_KEYUP, tag);
+        }
+        catch (Exception ex) { Core.Log.Ex("ToggleShowDesktop", ex); }
+    }
+
+    private void OnRawFourSwipe(NavKey dir)
+    {
+        // While open, the Windows 11 touchpad controller owns four-finger gestures
+        // (focus-nearest / pinch / overview / home). Left/right while closed stay Windows'
+        // virtual-desktop switch; up/down open LaptopedWM's overview.
+        if (_open || _committing) return;
+        if (dir is NavKey.Left or NavKey.Right) return;
+        StartSwipeSwitching();
+        OnAltTab(false);
+        if (_open) ToggleOverview();
+    }
+
+    private void OnRawFourTap()
+    {
+        // Four-finger tap while closed: open LaptopedWM in overview instead of leaving it to the
+        // shell's notification surface. While open, the controller handles the four-finger tap.
+        if (_open || _committing) return;
+        StartSwipeSwitching();
+        OnAltTab(false);
+        if (_open) ToggleOverview();
+    }
+
+    private void OnOverview()
+    {
+        if (_committing) return;
+        if (_open)
+        {
+            ToggleOverview();
+            return;
+        }
+        OnAltTab(false);
+        if (_open) ToggleOverview();
+    }
+
+    private void OnTouchpadHomeToggle()
+    {
+        if (!_open || _committing || _editingPin != null) return;
+        ToggleHome();
+    }
+
+    private void OnTouchpadFocusNearest(NavKey dir)
+    {
+        if (!_open || _committing || _editingPin != null) return;
+        MoveSelection(dir);
     }
 
     private void CycleSelection(bool shift)
@@ -1473,8 +1744,8 @@ internal sealed class OverlayForm : Form
     {
         if (_renderer == null) return;
         string dir = System.IO.Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "PrinceWM");
-        string path = System.IO.Path.Combine(dir, $"PrinceWM_{DateTime.Now:yyyyMMdd_HHmmss}.png");
+            Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "LaptopedWM");
+        string path = System.IO.Path.Combine(dir, $"LaptopedWM_{DateTime.Now:yyyyMMdd_HHmmss}.png");
         _renderer.RequestScreenshot(path);
         _tray.BalloonTipTitle = "Screenshot copied";
         _tray.BalloonTipText = "On the clipboard, and saved to " + path;
@@ -1491,7 +1762,27 @@ internal sealed class OverlayForm : Form
         switch (e.KeyCode)
         {
             case Keys.W:
-                _camera.FitAll(_items, animate: true);
+                ToggleOverview();
+                break;
+            case Keys.Home:
+            case Keys.H:
+                ToggleHome();
+                break;
+            case Keys.D1:
+            case Keys.NumPad1:
+                if (e.Shift) SaveBookmark(1); else JumpBookmark(1);
+                break;
+            case Keys.D2:
+            case Keys.NumPad2:
+                if (e.Shift) SaveBookmark(2); else JumpBookmark(2);
+                break;
+            case Keys.D3:
+            case Keys.NumPad3:
+                if (e.Shift) SaveBookmark(3); else JumpBookmark(3);
+                break;
+            case Keys.D4:
+            case Keys.NumPad4:
+                if (e.Shift) SaveBookmark(4); else JumpBookmark(4);
                 break;
             case Keys.M:
             case Keys.F:
@@ -1658,6 +1949,8 @@ internal sealed class OverlayForm : Form
         if (it.StackCount > 1)
             menu.Items.Add($"Close all ({it.StackCount})", null, (_, _) => CloseStack(it));
         AddWorkspaceMenu(menu, it);
+        menu.Items.Add(new ToolStripSeparator());
+        AddBookmarkSaveItems(menu);
         menu.Show(this, p);
     }
 
@@ -1709,6 +2002,7 @@ internal sealed class OverlayForm : Form
                 _captures?.Update();
             }
             _camera.Step(dt);
+            StepTouchpad(dt);
             StepTileSlides(dt);
             float commitFade = _committing ? Math.Clamp(_commitElapsed / CommitDuration, 0f, 1f) : 0f;
             float openFade = 1f;
@@ -1738,7 +2032,7 @@ internal sealed class OverlayForm : Form
                 drilled ? null : _pins, _hoverPin, _hoverPinClose, _editingPin?.Id, _resizing?.Id, _draw,
                 drilled ? -1 : _snapTarget,
                 drilled ? null : _workspaces, connFrom, connTo, _tintFade,
-                drilled ? null : _ghosts);
+                drilled ? null : _ghosts, drilled ? null : GetBookmarkSlots());
         }
         catch (Exception ex)
         {
@@ -1764,6 +2058,21 @@ internal sealed class OverlayForm : Form
         {
             ToggleSettings();
             return;
+        }
+
+        if (!_draw.Active && _renderer != null)
+        {
+            if (_renderer.BookmarkAddRect.Width > 0f && _renderer.BookmarkAddRect.Contains(e.Location))
+            {
+                ShowBookmarkSaveMenu(e.Location);
+                return;
+            }
+            if (BookmarkHitTest(e.Location, out int bookmarkSlot))
+            {
+                if (e.Button == MouseButtons.Right) ShowBookmarkChipMenu(e.Location, bookmarkSlot);
+                else if (e.Button == MouseButtons.Left) JumpBookmark(bookmarkSlot);
+                return;
+            }
         }
 
         if (_draw.Active) { HandleDrawDown(e); return; }
@@ -2080,13 +2389,6 @@ internal sealed class OverlayForm : Form
         if (ghost != null) CommitGhost(ghost);
     }
 
-    protected override void OnMouseWheel(MouseEventArgs e)
-    {
-        if (_committing) return;
-        float factor = MathF.Pow(1.2f, e.Delta / 120f);
-        _camera.ZoomAt(new Vector2(e.X, e.Y), factor);
-    }
-
     private int HitTest(Point screen)
     {
         Vector2 world = _camera.ScreenToWorld(new Vector2(screen.X, screen.Y));
@@ -2117,6 +2419,10 @@ internal sealed class OverlayForm : Form
             PinStore.Save(_pins);
             DrawStore.Save(_strokes);
             Application.Idle -= OnIdle;
+            Application.ApplicationExit -= OnApplicationExit;
+            DisposeTouchpad();
+            DisposeRawTouchpad();
+            SystemTouchpadSettings.Restore();
             if (_foreHook != IntPtr.Zero) { NativeMethods.UnhookWinEvent(_foreHook); _foreHook = IntPtr.Zero; }
             _hook?.Dispose();
             _captures?.Dispose();

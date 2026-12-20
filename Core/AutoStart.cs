@@ -1,10 +1,10 @@
 using System.Diagnostics;
 
-namespace PrinceWM.Core;
+namespace LaptopedWM.Core;
 
 internal static class AutoStart
 {
-    private const string TaskName = "PrinceWMSwitcher";
+    private const string TaskName = "LaptopedWMSwitcher";
 
     public static bool IsEnabled() => Run($"/Query /TN \"{TaskName}\"") == 0;
 

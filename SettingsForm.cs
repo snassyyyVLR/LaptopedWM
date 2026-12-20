@@ -1,11 +1,11 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.Windows.Forms;
-using PrinceWM.Core;
-using PrinceWM.Native;
-using PrinceWM.UI;
+using LaptopedWM.Core;
+using LaptopedWM.Native;
+using LaptopedWM.UI;
 
-namespace PrinceWM;
+namespace LaptopedWM;
 
 internal sealed class SettingsForm : Form, IMessageFilter
 {
@@ -208,6 +208,14 @@ internal sealed class SettingsForm : Form, IMessageFilter
         Slider("Hover lift", 0, 80, () => _theme.HoverLift, v => _theme.HoverLift = v, ref y);
         Toggle("Remember zoom level", () => _theme.RememberZoom, v => _theme.RememberZoom = v, ref y);
 
+        Section("Trackpad", ref y);
+        Toggle("Enable precision touchpad gestures", () => _theme.TrackpadEnabled, v => _theme.TrackpadEnabled = v, ref y);
+        Toggle("Take over Windows 3-finger swipes", () => _theme.TakeOverSystemTouchpadGestures, v => _theme.TakeOverSystemTouchpadGestures = v, ref y);
+        Toggle("Momentum after swipe / scroll", () => _theme.TrackpadMomentum, v => _theme.TrackpadMomentum = v, ref y);
+        Toggle("Mouse wheel zooms (instead of panning)", () => _theme.WheelZooms, v => _theme.WheelZooms = v, ref y);
+        Slider("Trackpad pan speed", 50, 200, () => _theme.TrackpadPanSpeed, v => _theme.TrackpadPanSpeed = v, ref y);
+        Slider("Trackpad zoom speed", 50, 200, () => _theme.TrackpadZoomSpeed, v => _theme.TrackpadZoomSpeed = v, ref y);
+
         Section("Layout", ref y);
         Toggle("Drag-to-tile windows", () => _theme.DragToTile, v => _theme.DragToTile = v, ref y, beta: true);
         Button("Rearrange all tiles", ModernUI.Accent, () => { RearrangeRequested?.Invoke(); Close(); }, ref y);
@@ -328,6 +336,12 @@ internal sealed class SettingsForm : Form, IMessageFilter
         _theme.UseWallpaper = d.UseWallpaper; _theme.BlurAmount = d.BlurAmount;
         _theme.TintColor = d.TintColor; _theme.TintStrength = d.TintStrength;
         _theme.SummonMods = d.SummonMods; _theme.SummonKey = d.SummonKey;
+        _theme.TrackpadEnabled = d.TrackpadEnabled;
+        _theme.TrackpadPanSpeed = d.TrackpadPanSpeed;
+        _theme.TrackpadZoomSpeed = d.TrackpadZoomSpeed;
+        _theme.TrackpadMomentum = d.TrackpadMomentum;
+        _theme.WheelZooms = d.WheelZooms;
+        _theme.TakeOverSystemTouchpadGestures = d.TakeOverSystemTouchpadGestures;
         Emit();
         Build();
     }

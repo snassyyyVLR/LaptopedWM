@@ -1,9 +1,9 @@
-namespace PrinceWM.Core;
+namespace LaptopedWM.Core;
 
 internal static class Log
 {
     private static readonly string Path = System.IO.Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PrinceWM", "PrinceWM.log");
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LaptopedWM", "LaptopedWM.log");
     private static readonly object Gate = new();
 
     public static void Write(string msg)

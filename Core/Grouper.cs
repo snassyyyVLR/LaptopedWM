@@ -1,4 +1,4 @@
-namespace PrinceWM.Core;
+namespace LaptopedWM.Core;
 
 internal static class Grouper
 {

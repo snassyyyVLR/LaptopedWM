@@ -1,42 +1,160 @@
-# PrinceWM
+# LaptopedWM
 
-Infinite canvas tab switcher that replaces native Alt+Tab in Windows. Press Alt+Tab to
-spread your open windows across the canvas as live tiled previews, then switch, stack,
-arrange, annotate, and snap them however you want.
+A laptop / trackpad-focused fork of [Ravestars/PrinceWM](https://github.com/Ravestars/PrinceWM),
+with navigation features inspired by [malbiruk/driftwm](https://github.com/malbiruk/driftwm).
+
+LaptopedWM is an infinite-canvas tab switcher that replaces native Alt+Tab on Windows. Press
+Alt+Tab (or use a three-finger swipe) to spread your open windows across the canvas as live tiled
+previews, then switch, stack, arrange, annotate, and snap them however you want.
 
 ## Features
 
-- **Infinite canvas.** Drag, pinch, and flick through live previews of every window.
-- **Real MRU ordering.** Alt+Tab cycles through open windows in real most-recently-used
-  order, just as in native tab switchers.
-- **Seamless switching.** The chosen preview fades away smoothly and turns into the real
-  window
-- **App stacks and drill-down.** All windows belonging to the same application form a
-  tile. Click-mouse on the tile to unfold its windows in an individual page.
+- **Infinite canvas.** Drag, two-finger scroll, pinch, and flick through live previews of every window.
+- **Real MRU ordering.** Alt+Tab cycles through open windows in real most-recently-used order.
+- **Seamless switching.** The chosen preview fades away smoothly into the real window.
+- **App stacks and drill-down.** Windows of the same app form a tile; click the tile to unfold its windows.
 - **Pinboard mode.** Paste any image or stickies from the clipboard onto the canvas.
-- **Paint mode.** Draw freely on the canvas
-- **Live editing.** Live edit colors, grid, tile style, glow, animations, background,
-  wallpaper, etc.
-- **Drag to tile (beta).** Drop one window's tile onto another, snapping real windows
-  side-by-side.
+- **Paint mode.** Draw freely on the canvas.
+- **Live editing.** Edit colors, grid, tile style, glow, animations, background, wallpaper, etc.
+- **Drag to tile (beta).** Drop one window's tile onto another to snap real windows side-by-side.
+- **Laptop / Precision Touchpad support.** Gesture takeover, wheel pan/zoom, pinch zoom, momentum.
+- **driftwm-inspired view navigation.** Home/overview toggles, bookmark bar + bookmarks 1–4,
+  directional focus, and trackpad pinch/swipe gestures.
+- **Bookmark bar.** Saved views appear as clickable `★ 1`–`★ 4` chips at the top of the overlay;
+  `+ Bookmark` saves the current view. Right-click anywhere on the canvas or a tile and choose
+  **Bookmark this view** to add one without remembering a shortcut.
+
+## Trackpad & laptop support
+
+### Precision Touchpad gestures
+
+| Input | Action | Notes |
+| --- | --- | --- |
+| Three-finger swipe left / right | Open LaptopedWM, then cycle cards; lift to switch | Replaces Windows' own Alt-Tab / Explorer task switcher. While LaptopedWM runs it takes over Windows' 3-finger slides so the native switcher cannot overlap. |
+| Three-finger swipe up | Open LaptopedWM in overview if closed; toggle overview if open | Replaces the shell's Task View when closed; Task View is dismissed if it still appears. |
+| Three-finger swipe down | Home toggle while the overlay is open; Show Desktop while closed | Show Desktop is re-sent by LaptopedWM while the Windows gesture is taken over. |
+| Three-finger tap | Center the selected window | While the overlay is open; Windows 11 24H2+. |
+| Three-finger pinch | Zoom at the pointer | While the overlay is open; Windows 11 24H2+. |
+| Four-finger swipe up / down | Open LaptopedWM in overview if closed | While open, the Windows 11 24H2+ controller handles four-finger focus/pinch instead. |
+| Four-finger swipe left / right | Focus the nearest window while the overlay is open | When closed, left/right stay Windows' virtual-desktop switch. |
+| Four-finger pinch in | Toggle overview (zoom-to-fit) | While the overlay is open; Windows 11 24H2+. |
+| Four-finger pinch out | Toggle home (fit view ↔ remembered view) | While the overlay is open; Windows 11 24H2+. |
+| Four-finger tap | Open overview if closed; toggle overview if open | While closed this uses Raw Input; while open this uses the Windows 11 24H2+ controller. |
+| Two-finger scroll | Pan the canvas | Horizontal and vertical; includes short momentum coast. |
+| Pinch / Ctrl + wheel | Zoom at the pointer | Windows sends two-finger pinch as Ctrl+wheel. |
+| Mouse wheel | Pan vertically | Enable **Mouse wheel zooms** in Settings → Customize → Trackpad to restore wheel-only zooming. |
+| Tilt wheel | Pan horizontally | Most mice/touchpads expose horizontal scroll as a tilt wheel. |
+
+> **Windows 11 24H2 (build 26100) or newer** is required for the global touchpad gesture
+> controller (three-finger pinch/tap, four-finger swipe/pinch/tap). Three-finger horizontal,
+> vertical, and four-finger swipe/tap recognition use Raw Input and work on Windows 10/11
+> Precision Touchpads. On unsupported hardware or older Windows, the app still works with wheel
+> panning, Ctrl+wheel zooming, and the keyboard shortcuts below.
+
+### Taking over Windows' 3-finger gestures
+
+Windows normally runs its own 3-finger "Switch apps" / "Show desktop" gesture in Explorer, which
+would open beside LaptopedWM and overlap. While LaptopedWM runs (and **Take over Windows 3-finger
+swipes** is enabled, the default), it:
+
+- saves your current `HKCU\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad\ThreeFingerSlideEnabled`
+  value under `%APPDATA%\LaptopedWM\touchpad-gesture-backup.txt`;
+- sets that value to `0` (Windows 3-finger slides off);
+- notifies the Windows 11 25H2 shell settings cache so the change applies immediately (on older
+  builds the registry value takes effect after Explorer restarts/sign-in);
+- restores your original value and deletes the backup when LaptopedWM exits or the setting is
+  turned off.
+
+LaptopedWM's Raw Input tracker handles 3-finger swipes for as long as takeover is active, even
+with the Windows value at `0` — so disabling the Windows gesture no longer disables
+LaptopedWM's. Until the shell applies the change, the app still closes Explorer's switcher/Task
+View with Escape whenever it appears over the overlay. If you want Windows' native 3-finger
+gestures back while LaptopedWM is running, turn off **Take over Windows 3-finger swipes** in
+Settings → Customize → Trackpad.
+
+### Bookmarks & view navigation
+
+- **Bookmark bar (top-left of the overlay):** saved bookmarks show as `★ 1`, `★ 2`, … chips.
+  Click a chip to jump there; right-click it to go there, overwrite it with the current view, or
+  remove it. The `+ Bookmark` chip opens the save menu for slots 1–4.
+- **Right-click a tile or empty canvas → Bookmark this view** → choose slot 1–4.
+- **Keyboard:** `Shift+1`–`Shift+4` saves the current view; `1`–`4` jumps to that bookmark
+  (the current zoom is kept). `Home`/`H` toggles home, `W` toggles overview.
+- Bookmarks are stored in `%APPDATA%\LaptopedWM\viewstate.json`.
+
+### In-overlay keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| `W` | Toggle overview (zoom-to-fit) |
+| `Home` / `H` | Toggle home view |
+| `1`–`4` | Jump to bookmark 1–4 |
+| `Shift+1`–`Shift+4` | Save the current canvas position as bookmark 1–4 |
+| Arrow keys | Focus the nearest window in that direction |
+| `Shift` + arrow | Nudge the selected tile |
+| `+` / `-` | Zoom in / out |
+| `0` / `Z` | Reset zoom |
+| `M` / `F` | Focus-fill the selected window |
+| `C` | Center the selected window |
+| `R` | Rearrange all tiles |
+| `Enter` / click | Switch to the selected window |
+| `Esc` | Close the overlay / leave drill-down / cancel |
+| `F12` / `PrintScreen` | Save a screenshot to `Pictures\LaptopedWM` |
+
+### Trackpad settings
+
+**Settings (the arrow tab in the overlay) → Customize → Trackpad**:
+
+- Enable precision touchpad gestures
+- Take over Windows 3-finger swipes (recommended; restores your Windows setting on exit)
+- Momentum after swipe / scroll
+- Mouse wheel zooms (instead of panning)
+- Trackpad pan speed (50–200%)
+- Trackpad zoom speed (50–200%)
+
+Set `PRINCEWM_TRACKPAD_DEBUG=1` before launching to write short gesture diagnostics to
+`%APPDATA%\LaptopedWM\LaptopedWM.log` (the environment variable name is kept for compatibility).
 
 ## Compiling
 
-Requires the .NET 9 SDK on Windows 10/11.
+Requires the **.NET 9 SDK** on Windows 10/11. The Windows 11 Precision Touchpad API projection is
+restored automatically from NuGet (`WindowsSdkPackageVersion 10.0.28000.87`).
 
+```powershell
+dotnet build LaptopedWM.csproj -c Release
 ```
-dotnet build PrinceWM.csproj -c Release
+
+Run the tests:
+
+```powershell
+dotnet test Tests\LaptopedWM.Tests.csproj -c Release
 ```
 
-Oh also people who area reading this the app was vibe coded by a bit mostly multiscreen support because i dont own two screens i had to use claude code for that part. Please understand <33
-
-The application will need to run as an administrator because it hooks globally.
+The application needs to run as an administrator because it hooks global input.
 
 ## Technical details
 
 C#, .NET 9, WinForms host. Vortice.Windows for DirectX 11 + DXGI + Direct2D.
-Windows.Graphics.Capture is used for capturing live window textures.
+Windows.Graphics.Capture is used for live window textures.
 
-## License
+Laptop input adds:
 
-[MIT license](LICENSE)
+- `Native/AltTabHook.cs` — low-level keyboard hook, including touchpad-injected shortcuts.
+- `Native/TouchpadRawInput.cs` + `Core/TouchpadSwipeTracker.cs` — Raw Input HID contact parsing
+  for three/four-finger swipes and taps (with Explorer switch-window dismissal).
+- `Native/TouchpadGestures.cs` + `OverlayForm.Touchpad.cs` — Windows Precision Touchpad global
+  gesture controller, wheel pan/zoom, momentum, home/overview, bookmarks, and bookmark bar.
+- `Native/SystemTouchpadSettings.cs` — temporarily disables Windows' 3-finger slides (with backup,
+  restore, and live Windows 11 25H2 shell-cache notification).
+- `Core/ViewStateStore.cs` — persisted bookmark positions in `%APPDATA%\LaptopedWM\viewstate.json`.
+- `Core/LegacyDataMigration.cs` — one-time copy of an existing PrinceWM `%APPDATA%` folder.
+
+## Credits & license
+
+- Forked from [Ravestars/PrinceWM](https://github.com/Ravestars/PrinceWM) (MIT).
+- Trackpad and navigation feature inspiration from [malbiruk/driftwm](https://github.com/malbiruk/driftwm) (GPL-3.0-or-later; no driftwm source code is included here).
+- Precision Touchpad Raw Input frame parsing and three-finger swipe recognition are adapted from
+  [The-Rustceeans/WinRust](https://github.com/The-Rustceeans/WinRust) (MIT OR Apache-2.0).
+- LaptopedWM fork: [snassyyyVLR/LaptopedWM](https://github.com/snassyyyVLR/LaptopedWM).
+
+[PrinceWM's MIT license](LICENSE) applies to this fork.

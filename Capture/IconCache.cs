@@ -1,11 +1,11 @@
 using System.Drawing.Imaging;
-using PrinceWM.Core;
-using PrinceWM.Native;
+using LaptopedWM.Core;
+using LaptopedWM.Native;
 using Vortice.Direct2D1;
 using Vortice.DXGI;
 using DcAlphaMode = Vortice.DCommon.AlphaMode;
 
-namespace PrinceWM.Capture;
+namespace LaptopedWM.Capture;
 
 internal sealed class IconCache : IDisposable
 {

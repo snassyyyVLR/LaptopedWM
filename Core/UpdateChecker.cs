@@ -2,14 +2,14 @@ using System.Net.Http;
 using System.Reflection;
 using System.Text.Json;
 
-namespace PrinceWM.Core;
+namespace LaptopedWM.Core;
 
 internal static class UpdateChecker
 {
-    private const string Repo = "Ravestars/PrinceWM";
+    private const string Repo = "snassyyyVLR/LaptopedWM";
 
     private static readonly string Dir =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PrinceWM");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LaptopedWM");
     private static readonly string OptOutPath = Path.Combine(Dir, "updates-disabled");
 
     public static string ReleasesUrl => $"https://github.com/{Repo}/releases/latest";
@@ -41,7 +41,7 @@ internal static class UpdateChecker
         try
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
-            http.DefaultRequestHeaders.UserAgent.ParseAdd("PrinceWM");
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("LaptopedWM");
             string json = await http.GetStringAsync($"https://api.github.com/repos/{Repo}/releases/latest");
 
             using var doc = JsonDocument.Parse(json);

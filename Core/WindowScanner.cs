@@ -1,10 +1,10 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
-using PrinceWM.Native;
-using static PrinceWM.Native.NativeMethods;
+using LaptopedWM.Native;
+using static LaptopedWM.Native.NativeMethods;
 
-namespace PrinceWM.Core;
+namespace LaptopedWM.Core;
 
 internal static class WindowScanner
 {

@@ -1,6 +1,6 @@
 using Vortice.Mathematics;
 
-namespace PrinceWM.Core;
+namespace LaptopedWM.Core;
 
 internal sealed class Theme
 {
@@ -35,6 +35,14 @@ internal sealed class Theme
     public int MoveDownKey { get; set; } = 0x28;
     public int MoveLeftKey { get; set; } = 0x25;
     public int MoveRightKey { get; set; } = 0x27;
+
+    // Laptop / precision-touchpad behavior.
+    public bool TrackpadEnabled { get; set; } = true;
+    public int TrackpadPanSpeed { get; set; } = 100;
+    public int TrackpadZoomSpeed { get; set; } = 100;
+    public bool TrackpadMomentum { get; set; } = true;
+    public bool WheelZooms { get; set; } = false;
+    public bool TakeOverSystemTouchpadGestures { get; set; } = true;
 
     public bool UseWallpaper { get; set; } = false;
     public bool ShowDesktopIcons { get; set; } = false;
@@ -83,6 +91,12 @@ internal sealed class Theme
         MoveDownKey = MoveDownKey,
         MoveLeftKey = MoveLeftKey,
         MoveRightKey = MoveRightKey,
+        TrackpadEnabled = TrackpadEnabled,
+        TrackpadPanSpeed = TrackpadPanSpeed,
+        TrackpadZoomSpeed = TrackpadZoomSpeed,
+        TrackpadMomentum = TrackpadMomentum,
+        WheelZooms = WheelZooms,
+        TakeOverSystemTouchpadGestures = TakeOverSystemTouchpadGestures,
         UseWallpaper = UseWallpaper,
         ShowDesktopIcons = ShowDesktopIcons,
         BlurAmount = BlurAmount,

@@ -1,11 +1,11 @@
 using System.Text;
 
-namespace PrinceWM.Core;
+namespace LaptopedWM.Core;
 
 internal static class SnapStore
 {
     private static readonly string Dir =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PrinceWM", "snaps");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LaptopedWM", "snaps");
 
     private static string FileFor(string appKey)
     {
