@@ -74,9 +74,11 @@ Settings → Customize → Trackpad.
 
 ### Bookmarks & view navigation
 
-- **Bookmark bar (top-left of the overlay):** saved bookmarks show as `★ 1`, `★ 2`, … chips.
-  Click a chip to jump there; right-click it to go there, overwrite it with the current view, or
-  remove it. The `+ Bookmark` chip opens the save menu for slots 1–4.
+- **Bookmark bar (top-left of the overlay):** saved bookmarks appear as window-preview cards
+  with the app title and a small slot badge. Preview cards use the live captured bitmap (or a
+  saved snapshot / app icon for an app on another desktop). Click a card to jump there;
+  right-click it to go there, overwrite it with the current view, or remove it. The
+  **Bookmark view** card at the end opens the save menu for slots 1–4.
 - **Right-click a tile or empty canvas → Bookmark this view** → choose slot 1–4.
 - **Keyboard:** `Shift+1`–`Shift+4` saves the current view; `1`–`4` jumps to that bookmark
   (the current zoom is kept). A bookmark also focuses the tile that was selected when it was

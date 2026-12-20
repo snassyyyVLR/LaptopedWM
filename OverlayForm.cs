@@ -939,6 +939,7 @@ internal sealed partial class OverlayForm : Form
             : -1;
         if (_selected < 0) _selected = _items.Count > 0 ? 0 : -1;
         _captures?.Sync(_allWindows);
+        RefreshBookmarkCards();
     }
 
     private void ShowCanvas()
@@ -956,6 +957,8 @@ internal sealed partial class OverlayForm : Form
         _drillOnClick = -1;
         _rescanT = 0f;
         _tintFade = 0f;
+        _hoverBookmarkSlot = -1;
+        RefreshBookmarkCards();
 
         _camera.Viewport = new Vector2(ClientSize.Width, ClientSize.Height);
         bool zoomedOut = false;
@@ -1371,6 +1374,7 @@ internal sealed partial class OverlayForm : Form
         _pinResizeDrag = false;
         _commitTargetHwnd = IntPtr.Zero;
         _bookmarkTargetHwnd = IntPtr.Zero;
+        _hoverBookmarkSlot = -1;
         _draw.Active = false;
         _drawing = null;
         _erasing = false;
@@ -2066,7 +2070,7 @@ internal sealed partial class OverlayForm : Form
                 drilled ? null : _pins, _hoverPin, _hoverPinClose, _editingPin?.Id, _resizing?.Id, _draw,
                 drilled ? -1 : _snapTarget,
                 drilled ? null : _workspaces, connFrom, connTo, _tintFade,
-                drilled ? null : _ghosts, drilled ? null : GetBookmarkSlots());
+                drilled ? null : _ghosts, drilled ? null : GetBookmarkCards(), _hoverBookmarkSlot);
         }
         catch (Exception ex)
         {
@@ -2210,6 +2214,7 @@ internal sealed partial class OverlayForm : Form
         if (_committing) return;
 
         UpdateButtonHover(e.Location);
+        UpdateBookmarkHover(e.Location);
         if (_draw.Active) { HandleDrawMove(e); return; }
 
         if (_connectMode) { _lastMouse = e.Location; Invalidate(); return; }

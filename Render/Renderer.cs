@@ -262,54 +262,114 @@ internal sealed class Renderer : IDisposable
     public IReadOnlyList<(int slot, System.Drawing.RectangleF rect)> BookmarkRects => _bookmarkRects;
     public System.Drawing.RectangleF BookmarkAddRect { get; private set; }
 
-    private void DrawBookmarkBar(IReadOnlyList<int>? slots, float opacity)
+    private void DrawBookmarkBar(IReadOnlyList<BookmarkCard>? cards, IReadOnlyList<WindowItem> items,
+        Func<IntPtr, ID2D1Bitmap?> bitmapProvider, int hoverSlot, float opacity)
     {
         _bookmarkRects.Clear();
         BookmarkAddRect = default;
-        if (slots == null || opacity <= 0.01f) return;
+        if (cards == null || opacity <= 0.01f) return;
 
+        const float cardW = 156f, cardH = 96f, gap = 12f;
         float x = 22f;
-        float y = _safeTop + 58f;
-        const float h = 28f, gap = 8f, padX = 12f;
+        float y = _safeTop + 54f;
 
-        void DrawPill(string text, bool accent, Action<System.Drawing.RectangleF> store)
+        foreach (BookmarkCard card in cards)
         {
-            using var layout = _dwrite.CreateTextLayout(text, _titleFormat, 2000f, 100f);
-            float w = layout.Metrics.Width + padX * 2f;
-            var pill = new Rect(x, y, w, h);
-            var rect = new System.Drawing.RectangleF(x, y, w, h);
-            store(rect);
-            var rr = new RoundedRectangle { Rect = pill, RadiusX = h * 0.5f, RadiusY = h * 0.5f };
-            if (accent)
+            var rect = new Rect(x, y, cardW, cardH);
+            var rectF = new System.Drawing.RectangleF(x, y, cardW, cardH);
+            _bookmarkRects.Add((card.Slot, rectF));
+            var rr = new RoundedRectangle { Rect = rect, RadiusX = 10f, RadiusY = 10f };
+            bool hovered = card.Slot == hoverSlot;
+
+            SetDyn(Theme.Rgb(20, 22, 27), 0.94f * opacity);
+            _d2d.FillRoundedRectangle(rr, _dyn);
+
+            WindowItem? item = items.FirstOrDefault(it => it.Hwnd == card.Hwnd);
+            if (item == null && !string.IsNullOrEmpty(card.AppKey))
+                item = items.FirstOrDefault(it => it.AppKey == card.AppKey);
+            WindowItem previewItem = item ?? new WindowItem
             {
-                SetDyn(_theme.Accent, 0.22f * opacity);
-                _d2d.FillRoundedRectangle(rr, _dyn);
-                _borderSel.Opacity = opacity;
-                _d2d.DrawRoundedRectangle(rr, _borderSel, 1.2f);
-                _borderSel.Opacity = 1f;
-                _text.Opacity = opacity;
-                _d2d.DrawText(text, _titleFormat, pill, _text, DrawTextOptions.None);
-                _text.Opacity = 1f;
+                Hwnd = card.Hwnd,
+                Title = card.Title,
+                AppKey = string.IsNullOrEmpty(card.AppKey) ? $"bookmark:{card.Slot}" : card.AppKey,
+            };
+
+            ID2D1Bitmap? bmp = card.Hwnd != IntPtr.Zero ? bitmapProvider(card.Hwnd) : null;
+            if (bmp == null) bmp = SnapshotProvider?.Invoke(previewItem);
+            if (bmp != null)
+            {
+                DrawTileBitmap(bmp, rect, rr, 0.96f * opacity);
             }
             else
             {
-                _badgeBg.Opacity = 0.82f * opacity;
-                _d2d.FillRoundedRectangle(rr, _badgeBg);
-                _badgeBg.Opacity = 1f;
+                ID2D1Bitmap? icon = IconProvider?.Invoke(item ?? previewItem);
+                if (icon != null)
+                {
+                    const float iconSize = 34f;
+                    var dest = new Rect(x + (cardW - iconSize) * 0.5f, y + (cardH - iconSize) * 0.5f - 8f, iconSize, iconSize);
+                    var iconSize2 = icon.Size;
+                    ((ID2D1RenderTarget)_d2d).DrawBitmap(icon, dest, opacity, BitmapInterpolationMode.Linear,
+                        new Rect(0f, 0f, iconSize2.Width, iconSize2.Height));
+                }
+                else
+                {
+                    SetDyn(Theme.Rgb(44, 48, 58), 0.95f * opacity);
+                    _d2d.FillRoundedRectangle(rr, _dyn);
+                }
+            }
+
+            // Caption strip with the window title.
+            var cap = new Rect(x, y + cardH - 25f, cardW, 25f);
+            SetDyn(Theme.Rgb(8, 10, 14), 0.84f * opacity);
+            _d2d.FillRectangle(cap, _dyn);
+            _text.Opacity = opacity;
+            _d2d.DrawText(card.Title, _hintFormat, new Rect(x + 8f, y + cardH - 23f, cardW - 16f, 22f),
+                _text, DrawTextOptions.Clip);
+            _text.Opacity = 1f;
+
+            // Border + hover accent.
+            if (hovered)
+            {
+                _borderSel.Opacity = opacity;
+                _d2d.DrawRoundedRectangle(rr, _borderSel, 2.2f);
+                _borderSel.Opacity = 1f;
+            }
+            else
+            {
                 _noteEdge.Opacity = opacity;
                 _d2d.DrawRoundedRectangle(rr, _noteEdge, 1.1f);
                 _noteEdge.Opacity = 1f;
-                _textDim.Opacity = opacity;
-                _d2d.DrawText(text, _titleFormat, pill, _textDim, DrawTextOptions.None);
-                _textDim.Opacity = 1f;
             }
-            x += w + gap;
+
+            // Slot badge.
+            var badge = new Rect(x + 7f, y + 7f, 22f, 22f);
+            var badgeRr = new RoundedRectangle { Rect = badge, RadiusX = 6f, RadiusY = 6f };
+            SetDyn(_theme.Accent, 0.96f * opacity);
+            _d2d.FillRoundedRectangle(badgeRr, _dyn);
+            SetDyn(Theme.Rgb(18, 20, 26), opacity);
+            _d2d.DrawText(card.Slot.ToString(), _badgeFormat, badge, _dyn, DrawTextOptions.None);
+
+            x += cardW + gap;
         }
 
-        foreach (int slot in slots)
-            DrawPill($"★ {slot}", accent: true, r => _bookmarkRects.Add((slot, r)));
+        // Add-bookmark card.
+        {
+            var rect = new Rect(x, y, cardW, cardH);
+            BookmarkAddRect = new System.Drawing.RectangleF(x, y, cardW, cardH);
+            bool hovered = hoverSlot == 0;
+            var rr = new RoundedRectangle { Rect = rect, RadiusX = 10f, RadiusY = 10f };
+            SetDyn(Theme.Rgb(18, 20, 25), hovered ? 0.86f * opacity : 0.66f * opacity);
+            _d2d.FillRoundedRectangle(rr, _dyn);
+            _borderSel.Opacity = hovered ? opacity : 0.30f * opacity;
+            _d2d.DrawRoundedRectangle(rr, _borderSel, hovered ? 2f : 1.1f);
+            _borderSel.Opacity = 1f;
 
-        DrawPill("+ Bookmark", accent: false, r => BookmarkAddRect = r);
+            float midY = y + cardH * 0.5f;
+            _text.Opacity = hovered ? opacity : 0.82f * opacity;
+            _d2d.DrawText("+", _captionFormat, new Rect(x, midY - 24f, cardW, 26f), _text, DrawTextOptions.None);
+            _d2d.DrawText("Bookmark view", _hintFormat, new Rect(x, midY + 2f, cardW, 20f), _text, DrawTextOptions.None);
+            _text.Opacity = 1f;
+        }
     }
 
     public void Render(Camera camera, IReadOnlyList<WindowItem> items, int selectedIndex,
@@ -320,7 +380,8 @@ internal sealed class Renderer : IDisposable
         int snapTargetIndex = -1,
         IReadOnlyList<Workspace>? workspaces = null,
         Vector2? connectFrom = null, Vector2? connectTo = null, float tintFade = 1f,
-        IReadOnlyList<GhostTile>? ghosts = null, IReadOnlyList<int>? bookmarkSlots = null)
+        IReadOnlyList<GhostTile>? ghosts = null, IReadOnlyList<BookmarkCard>? bookmarkCards = null,
+        int hoverBookmarkSlot = -1)
     {
         StepHoverSprings(items, hoverIndex, commitFade, dt);
         if (draw != null) StepButtonSprings(draw, dt);
@@ -392,7 +453,7 @@ internal sealed class Renderer : IDisposable
         if (pins != null && pins.Count > 0)
             DrawPinChrome(camera, pins, hoverPinIndex, hoverPinClose, (1f - commitFade) * globalOpacity);
         DrawOverlayText(items, selectedIndex, (1f - commitFade) * globalOpacity);
-        DrawBookmarkBar(bookmarkSlots, (1f - commitFade) * globalOpacity);
+        DrawBookmarkBar(bookmarkCards, items, bitmapProvider, hoverBookmarkSlot, (1f - commitFade) * globalOpacity);
         DrawArrow((1f - commitFade) * globalOpacity);
         if (draw != null) DrawToolbar(draw, (1f - commitFade) * globalOpacity);
 
@@ -1300,7 +1361,7 @@ internal sealed class Renderer : IDisposable
                     new Rect(0, _safeTop + 22f, _width, 30f), _text, DrawTextOptions.Clip);
 
             if (_theme.ShowHints)
-                _d2d.DrawText("drag / 2-finger scroll pan · pinch or Ctrl+wheel zoom · 4-finger swipe focus · Home · W overview · 1-4 bookmarks · click + Bookmark to save · click/Enter switch · Esc",
+                _d2d.DrawText("drag / 2-finger scroll pan · pinch or Ctrl+wheel zoom · 4-finger swipe focus · Home · W overview · 1-4 bookmarks · Bookmark view card to save · click/Enter switch · Esc",
                     _hintFormat, new Rect(0, _height - _safeBottom - 34f, _width, 24f), _textDim, DrawTextOptions.Clip);
         }
 

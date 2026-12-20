@@ -94,6 +94,10 @@ internal sealed partial class OverlayForm
     // virtual desktop). Enter commits this handle; FinalizeCommit switches desktop and activates it.
     private IntPtr _bookmarkTargetHwnd;
 
+    // Cached bookmark-bar cards (preview/title/hwnd per saved slot) and hover state.
+    private readonly List<BookmarkCard> _bookmarkCards = new();
+    private int _hoverBookmarkSlot = -1;
+
     // ---------------------------------------------------------------------------------------
     // Touchpad lifecycle
     // ---------------------------------------------------------------------------------------
@@ -546,12 +550,6 @@ internal sealed partial class OverlayForm
                 !float.IsFinite(pos.X) || !float.IsFinite(pos.Y))
             {
                 TouchpadDebug.Write($"JumpBookmark({n}): not set");
-                if (_tray != null)
-                {
-                    _tray.BalloonTipTitle = "LaptopedWM";
-                    _tray.BalloonTipText = $"Bookmark {n} is not set yet — use + Bookmark at the top.";
-                    _tray.ShowBalloonTip(1800);
-                }
                 return;
             }
             _camera.TweenTo(pos, _camera.TargetZoom, 0.34f, easeOut: true);
@@ -591,13 +589,6 @@ internal sealed partial class OverlayForm
         {
             _bookmarkTargetHwnd = hwnd;
             _selected = -1;
-            string name = string.IsNullOrEmpty(title) ? "bookmarked app" : title;
-            if (_tray != null)
-            {
-                _tray.BalloonTipTitle = "LaptopedWM";
-                _tray.BalloonTipText = $"Bookmark {n}: {name} — press Enter to switch desktop and open";
-                _tray.ShowBalloonTip(1800);
-            }
             TouchpadDebug.Write($"JumpBookmark({n}): cross-desktop target 0x{hwnd.ToInt64():X}");
             return;
         }
@@ -636,6 +627,48 @@ internal sealed partial class OverlayForm
         for (int i = 1; i <= 4; i++)
             if (_viewState.Bookmarks.ContainsKey(i.ToString())) slots.Add(i);
         return slots;
+    }
+
+    private IReadOnlyList<BookmarkCard> GetBookmarkCards() => _bookmarkCards;
+
+    private void RefreshBookmarkCards()
+    {
+        _bookmarkCards.Clear();
+        for (int slot = 1; slot <= 4; slot++)
+        {
+            string key = slot.ToString();
+            if (!_viewState.Bookmarks.ContainsKey(key)) continue;
+
+            string appKey = _viewState.Focus.TryGetValue(key, out string? savedKey) ? savedKey : "";
+            string title = _viewState.FocusTitle.TryGetValue(key, out string? savedTitle) ? savedTitle : "";
+            _viewState.FocusExe.TryGetValue(key, out string? exe);
+            IntPtr hwnd = IntPtr.Zero;
+
+            if (!string.IsNullOrEmpty(appKey) && _items.Count > 0)
+            {
+                WindowItem? current = _items.Find(it => it.AppKey == appKey);
+                if (current != null)
+                {
+                    hwnd = current.Hwnd;
+                    title = current.Title;
+                }
+            }
+            if (hwnd == IntPtr.Zero && (!string.IsNullOrEmpty(appKey) || !string.IsNullOrEmpty(exe)))
+                hwnd = WindowScanner.FindWindowForBookmark(exe, appKey, title);
+
+            if (string.IsNullOrWhiteSpace(title))
+                title = !string.IsNullOrWhiteSpace(appKey) ? appKey : $"Bookmark {slot}";
+            _bookmarkCards.Add(new BookmarkCard(slot, title, hwnd, appKey));
+        }
+    }
+
+    private void UpdateBookmarkHover(Point p)
+    {
+        _hoverBookmarkSlot = -1;
+        if (_renderer == null) return;
+        if (BookmarkHitTest(p, out int slot)) { _hoverBookmarkSlot = slot; return; }
+        if (_renderer.BookmarkAddRect.Width > 0f && _renderer.BookmarkAddRect.Contains(p.X, p.Y))
+            _hoverBookmarkSlot = 0;
     }
 
     private bool BookmarkHitTest(Point p, out int slot)
@@ -703,7 +736,11 @@ internal sealed partial class OverlayForm
         changed |= _viewState.Focus.Remove(key);
         changed |= _viewState.FocusExe.Remove(key);
         changed |= _viewState.FocusTitle.Remove(key);
-        if (changed) ViewStateStore.Save(_viewState);
+        if (changed)
+        {
+            ViewStateStore.Save(_viewState);
+            RefreshBookmarkCards();
+        }
     }
 
     private void ClearBookmarks()
@@ -713,6 +750,7 @@ internal sealed partial class OverlayForm
         _viewState.FocusExe.Clear();
         _viewState.FocusTitle.Clear();
         ViewStateStore.Save(_viewState);
+        RefreshBookmarkCards();
     }
 
     private void SaveBookmark(int n)
@@ -737,13 +775,8 @@ internal sealed partial class OverlayForm
                 _viewState.FocusTitle.Remove(key);
             }
             ViewStateStore.Save(_viewState);
+            RefreshBookmarkCards();
             TouchpadDebug.Write($"SaveBookmark({n}) -> ({pos.X:0.#},{pos.Y:0.#}) focus={(_selected >= 0 && _selected < _items.Count ? _items[_selected].Title : "")}");
-            if (_tray != null)
-            {
-                _tray.BalloonTipTitle = "LaptopedWM";
-                _tray.BalloonTipText = $"Bookmark {n} saved";
-                _tray.ShowBalloonTip(1200);
-            }
         }
         catch (Exception ex) { Log.Ex("SaveBookmark", ex); }
     }

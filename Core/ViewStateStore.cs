@@ -7,6 +7,9 @@ namespace LaptopedWM.Core;
 /// Persisted canvas view state (bookmarked camera positions). Stored in
 /// %APPDATA%\LaptopedWM\viewstate.json, same pattern as ThemeStore / LayoutStore.
 /// </summary>
+/// <summary>One card in the overlay's bookmark bar (preview + title of the bookmarked app).</summary>
+internal readonly record struct BookmarkCard(int Slot, string Title, IntPtr Hwnd, string AppKey);
+
 internal sealed class ViewStateData
 {
     public Dictionary<string, Vector2> Bookmarks { get; set; } = new();
