@@ -87,8 +87,12 @@ internal sealed partial class OverlayForm
     private Vector2 _overviewReturnCenter;
     private float _overviewReturnZoom = 1f;
 
-    // Persisted bookmarks ("1".."4" -> world point).
+    // Persisted bookmarks ("1".."4" -> world point, plus the focused app/window metadata).
     private ViewStateData _viewState = ViewStateStore.Load();
+
+    // A bookmark whose focused window is not among the current desktop's tiles (e.g. another
+    // virtual desktop). Enter commits this handle; FinalizeCommit switches desktop and activates it.
+    private IntPtr _bookmarkTargetHwnd;
 
     // ---------------------------------------------------------------------------------------
     // Touchpad lifecycle
@@ -551,9 +555,79 @@ internal sealed partial class OverlayForm
                 return;
             }
             _camera.TweenTo(pos, _camera.TargetZoom, 0.34f, easeOut: true);
-            TouchpadDebug.Write($"JumpBookmark({n}) -> ({pos.X:0.#},{pos.Y:0.#})");
+            FocusBookmarkTarget(n, pos);
+            TouchpadDebug.Write($"JumpBookmark({n}) -> ({pos.X:0.#},{pos.Y:0.#}) selected={_selected}");
         }
         catch (Exception ex) { Log.Ex("JumpBookmark", ex); }
+    }
+
+    /// <summary>
+    /// Makes a bookmark useful for keyboard chaining: jumping to it also selects the tile that
+    /// was focused when the bookmark was saved (or the nearest tile to the bookmark position if
+    /// that app is gone). Pressing Enter afterwards opens that app immediately.
+    /// </summary>
+    private void FocusBookmarkTarget(int n, Vector2 worldPoint)
+    {
+        _bookmarkTargetHwnd = IntPtr.Zero;
+        string key = n.ToString();
+        string? appKey = _viewState.Focus.TryGetValue(key, out string? saved) ? saved : null;
+
+        int idx = string.IsNullOrEmpty(appKey) || _items.Count == 0
+            ? -1
+            : _items.FindIndex(it => it.AppKey == appKey);
+        if (idx >= 0)
+        {
+            _selected = idx;
+            return;
+        }
+
+        // The app may be on another virtual desktop (hidden/cloaked from the normal scan).
+        _viewState.FocusExe.TryGetValue(key, out string? exe);
+        _viewState.FocusTitle.TryGetValue(key, out string? title);
+        IntPtr hwnd = string.IsNullOrEmpty(appKey) && string.IsNullOrEmpty(exe)
+            ? IntPtr.Zero
+            : WindowScanner.FindWindowForBookmark(exe, appKey, title);
+        if (hwnd != IntPtr.Zero)
+        {
+            _bookmarkTargetHwnd = hwnd;
+            _selected = -1;
+            string name = string.IsNullOrEmpty(title) ? "bookmarked app" : title;
+            if (_tray != null)
+            {
+                _tray.BalloonTipTitle = "LaptopedWM";
+                _tray.BalloonTipText = $"Bookmark {n}: {name} — press Enter to switch desktop and open";
+                _tray.ShowBalloonTip(1800);
+            }
+            TouchpadDebug.Write($"JumpBookmark({n}): cross-desktop target 0x{hwnd.ToInt64():X}");
+            return;
+        }
+
+        int near = NearestItemToWorld(worldPoint);
+        if (near >= 0) _selected = near;
+    }
+
+    private int NearestItemToWorld(Vector2 p)
+    {
+        int best = -1;
+        float bestDist = float.MaxValue;
+        for (int i = 0; i < _items.Count; i++)
+        {
+            WindowItem it = _items[i];
+            float dx = MathF.Max(MathF.Max(it.WorldPos.X - p.X, 0f), p.X - (it.WorldPos.X + it.WorldSize.X));
+            float dy = MathF.Max(MathF.Max(it.WorldPos.Y - p.Y, 0f), p.Y - (it.WorldPos.Y + it.WorldSize.Y));
+            float dist = dx * dx + dy * dy;
+            if (dist < bestDist - 0.01f)
+            {
+                bestDist = dist;
+                best = i;
+            }
+            else if (MathF.Abs(dist - bestDist) <= 0.01f && best >= 0 &&
+                     Vector2.DistanceSquared(it.WorldCenter, p) < Vector2.DistanceSquared(_items[best].WorldCenter, p))
+            {
+                best = i;
+            }
+        }
+        return best;
     }
 
     private List<int> GetBookmarkSlots()
@@ -624,13 +698,20 @@ internal sealed partial class OverlayForm
 
     private void RemoveBookmark(int slot)
     {
-        if (_viewState.Bookmarks.Remove(slot.ToString()))
-            ViewStateStore.Save(_viewState);
+        string key = slot.ToString();
+        bool changed = _viewState.Bookmarks.Remove(key);
+        changed |= _viewState.Focus.Remove(key);
+        changed |= _viewState.FocusExe.Remove(key);
+        changed |= _viewState.FocusTitle.Remove(key);
+        if (changed) ViewStateStore.Save(_viewState);
     }
 
     private void ClearBookmarks()
     {
         _viewState.Bookmarks.Clear();
+        _viewState.Focus.Clear();
+        _viewState.FocusExe.Clear();
+        _viewState.FocusTitle.Clear();
         ViewStateStore.Save(_viewState);
     }
 
@@ -640,9 +721,23 @@ internal sealed partial class OverlayForm
         try
         {
             Vector2 pos = _camera.TargetCenter;
-            _viewState.Bookmarks[n.ToString()] = pos;
+            string key = n.ToString();
+            _viewState.Bookmarks[key] = pos;
+            if (_selected >= 0 && _selected < _items.Count)
+            {
+                WindowItem target = _items[_selected];
+                _viewState.Focus[key] = target.AppKey;
+                _viewState.FocusExe[key] = NativeMethods.ProcessPath(target.Hwnd);
+                _viewState.FocusTitle[key] = target.Title;
+            }
+            else
+            {
+                _viewState.Focus.Remove(key);
+                _viewState.FocusExe.Remove(key);
+                _viewState.FocusTitle.Remove(key);
+            }
             ViewStateStore.Save(_viewState);
-            TouchpadDebug.Write($"SaveBookmark({n}) -> ({pos.X:0.#},{pos.Y:0.#})");
+            TouchpadDebug.Write($"SaveBookmark({n}) -> ({pos.X:0.#},{pos.Y:0.#}) focus={(_selected >= 0 && _selected < _items.Count ? _items[_selected].Title : "")}");
             if (_tray != null)
             {
                 _tray.BalloonTipTitle = "LaptopedWM";

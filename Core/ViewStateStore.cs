@@ -10,6 +10,15 @@ namespace LaptopedWM.Core;
 internal sealed class ViewStateData
 {
     public Dictionary<string, Vector2> Bookmarks { get; set; } = new();
+
+    /// <summary>Slot -> focused tile's AppKey at save time, so jumping to a bookmark also selects it.</summary>
+    public Dictionary<string, string> Focus { get; set; } = new();
+
+    /// <summary>Slot -> focused window's executable path (lets a bookmark find the app across virtual desktops).</summary>
+    public Dictionary<string, string> FocusExe { get; set; } = new();
+
+    /// <summary>Slot -> focused window title (disambiguates multiple windows of the same app).</summary>
+    public Dictionary<string, string> FocusTitle { get; set; } = new();
 }
 
 internal static class ViewStateStore
@@ -36,6 +45,9 @@ internal static class ViewStateStore
             var data = JsonSerializer.Deserialize<ViewStateData>(json, Options);
             if (data == null) return new ViewStateData();
             data.Bookmarks ??= new Dictionary<string, Vector2>();
+            data.Focus ??= new Dictionary<string, string>();
+            data.FocusExe ??= new Dictionary<string, string>();
+            data.FocusTitle ??= new Dictionary<string, string>();
             return data;
         }
         catch (Exception ex)

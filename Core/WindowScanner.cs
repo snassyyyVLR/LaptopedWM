@@ -154,6 +154,48 @@ internal static class WindowScanner
         return sb.ToString();
     }
 
+    /// <summary>
+    /// Finds a top-level window for a saved bookmark, including windows on other virtual desktops
+    /// (they are cloaked, which the normal canvas scan filters out). Matches by exact title,
+    /// executable path and app key; returns zero when nothing fits.
+    /// </summary>
+    public static IntPtr FindWindowForBookmark(string? exePath, string? appKey, string? title)
+    {
+        IntPtr best = IntPtr.Zero;
+        int bestScore = 0;
+        EnumWindows((hWnd, _) =>
+        {
+            if (!IsWindow(hWnd) || !IsWindowVisible(hWnd)) return true;
+            int len = GetWindowTextLength(hWnd);
+            if (len == 0) return true;
+
+            long exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE).ToInt64();
+            bool toolWindow = (exStyle & WS_EX_TOOLWINDOW) != 0;
+            bool appWindow = (exStyle & WS_EX_APPWINDOW) != 0;
+            if (toolWindow && !appWindow) return true;
+
+            string windowTitle = GetTitle(hWnd, len);
+            if (string.IsNullOrWhiteSpace(windowTitle)) return true;
+            string cls = GetClass(hWnd);
+            string path = ProcessPath(hWnd);
+            string app = $"{ProcessNameOf(hWnd)}|{cls}";
+
+            int score = 0;
+            if (!string.IsNullOrEmpty(title) && string.Equals(windowTitle, title, StringComparison.Ordinal)) score += 100;
+            if (!string.IsNullOrEmpty(exePath) && !string.IsNullOrEmpty(path) &&
+                string.Equals(path, exePath, StringComparison.OrdinalIgnoreCase)) score += 60;
+            if (!string.IsNullOrEmpty(appKey) && string.Equals(app, appKey, StringComparison.Ordinal)) score += 50;
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = hWnd;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return bestScore >= 50 ? best : IntPtr.Zero;
+    }
+
     public static bool Activate(IntPtr hWnd)
     {
         if (IsIconic(hWnd))

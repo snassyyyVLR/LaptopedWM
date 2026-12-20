@@ -38,6 +38,7 @@ internal sealed partial class OverlayForm : Form
     private bool _committing;
     private float _commitElapsed;
     private const float CommitDuration = 0.2f;
+    private IntPtr _commitTargetHwnd;
 
     private bool _opening;
     private float _openElapsed;
@@ -948,6 +949,8 @@ internal sealed partial class OverlayForm : Form
 
         _committing = false;
         _commitElapsed = 0f;
+        _commitTargetHwnd = IntPtr.Zero;
+        _bookmarkTargetHwnd = IntPtr.Zero;
         _tileDrag = -1;
         _dragCluster = null;
         _drillOnClick = -1;
@@ -1114,10 +1117,21 @@ internal sealed partial class OverlayForm : Form
         _commitElapsed = 0f;
 
         WindowItem it = _items[index];
+        _commitTargetHwnd = it.Hwnd;
         if (TryFramePerfect(it, out Vector2 center, out float zoom))
             _camera.TweenTo(center, zoom, CommitDuration, easeOut: true);
         else
             _camera.FocusFill(it, CommitDuration);
+    }
+
+    /// <summary>Commits a bookmark target that is not a visible tile (e.g. on another virtual desktop).</summary>
+    private void BeginCommitHwnd(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        _savedZoom = _camera.Zoom;
+        _commitTargetHwnd = hwnd;
+        _committing = true;
+        _commitElapsed = CommitDuration; // finalize on the next frame, no animation
     }
 
     private bool TryFramePerfect(WindowItem it, out Vector2 center, out float zoom)
@@ -1151,7 +1165,10 @@ internal sealed partial class OverlayForm : Form
 
     private void FinalizeCommit()
     {
-        IntPtr hwnd = _selected >= 0 && _selected < _items.Count ? _items[_selected].Hwnd : IntPtr.Zero;
+        IntPtr hwnd = _commitTargetHwnd;
+        if (hwnd == IntPtr.Zero && _selected >= 0 && _selected < _items.Count)
+            hwnd = _items[_selected].Hwnd;
+        _commitTargetHwnd = IntPtr.Zero;
 
         if (hwnd != IntPtr.Zero) { BumpMru(hwnd); ActivateVerified(hwnd); }
         HideOverlay();
@@ -1159,11 +1176,25 @@ internal sealed partial class OverlayForm : Form
 
     private static void ActivateVerified(IntPtr hwnd)
     {
+        // The target may live on another virtual desktop (a bookmark or a cross-desktop window).
+        // Switch there first; Win+Ctrl+Right is stable across Windows versions, unlike the
+        // undocumented desktop-switch COM interfaces.
+        try
+        {
+            if (VirtualDesktop.IsWindowOnCurrentDesktop(hwnd) == false)
+            {
+                bool switched = VirtualDesktop.EnsureOnCurrentDesktop(hwnd);
+                Log.Write($"commit desktop-switch target=0x{hwnd:X} switched={switched}");
+                Thread.Sleep(90);
+            }
+        }
+        catch (Exception ex) { Core.Log.Ex("ActivateVerified.DesktopSwitch", ex); }
+
         bool ok = WindowScanner.Activate(hwnd);
         int tries = 0;
         while (NativeMethods.GetForegroundWindow() != hwnd && tries < 4)
         {
-            System.Threading.Thread.Sleep(8);
+            Thread.Sleep(8);
             ok = WindowScanner.Activate(hwnd);
             tries++;
         }
@@ -1338,6 +1369,8 @@ internal sealed partial class OverlayForm : Form
         _hoverPin = -1;
         _resizing = null;
         _pinResizeDrag = false;
+        _commitTargetHwnd = IntPtr.Zero;
+        _bookmarkTargetHwnd = IntPtr.Zero;
         _draw.Active = false;
         _drawing = null;
         _erasing = false;
@@ -1673,7 +1706,8 @@ internal sealed partial class OverlayForm : Form
         switch (key)
         {
             case NavKey.Enter:
-                BeginCommit(_selected);
+                if (_selected >= 0) BeginCommit(_selected);
+                else if (_bookmarkTargetHwnd != IntPtr.Zero) BeginCommitHwnd(_bookmarkTargetHwnd);
                 break;
             case NavKey.Left:
             case NavKey.Up:

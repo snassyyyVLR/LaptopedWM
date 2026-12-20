@@ -15,6 +15,9 @@ public class ViewStateStoreTests
             var data = new ViewStateData();
             data.Bookmarks["1"] = new Vector2(123.5f, -45.25f);
             data.Bookmarks["4"] = new Vector2(-900f, 600f);
+            data.Focus["1"] = "code|Chrome_WidgetWin_1";
+            data.FocusExe["1"] = @"C:\Apps\Code.exe";
+            data.FocusTitle["1"] = "Project - Code";
 
             ViewStateStore.Save(data, file);
             ViewStateData loaded = ViewStateStore.Load(file);
@@ -22,6 +25,9 @@ public class ViewStateStoreTests
             Assert.Equal(2, loaded.Bookmarks.Count);
             Assert.Equal(new Vector2(123.5f, -45.25f), loaded.Bookmarks["1"]);
             Assert.Equal(new Vector2(-900f, 600f), loaded.Bookmarks["4"]);
+            Assert.Equal("code|Chrome_WidgetWin_1", loaded.Focus["1"]);
+            Assert.Equal(@"C:\Apps\Code.exe", loaded.FocusExe["1"]);
+            Assert.Equal("Project - Code", loaded.FocusTitle["1"]);
             Assert.Contains("\"X\"", File.ReadAllText(file));
         }
         finally

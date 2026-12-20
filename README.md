@@ -79,8 +79,14 @@ Settings → Customize → Trackpad.
   remove it. The `+ Bookmark` chip opens the save menu for slots 1–4.
 - **Right-click a tile or empty canvas → Bookmark this view** → choose slot 1–4.
 - **Keyboard:** `Shift+1`–`Shift+4` saves the current view; `1`–`4` jumps to that bookmark
-  (the current zoom is kept). `Home`/`H` toggles home, `W` toggles overview.
-- Bookmarks are stored in `%APPDATA%\LaptopedWM\viewstate.json`.
+  (the current zoom is kept). A bookmark also focuses the tile that was selected when it was
+  saved (or the nearest tile if that app is gone), so you can step through `1` `2` `3` `4` and
+  press `Enter` to open the selected app right away. If the bookmarked app is on another virtual
+  desktop, jumping to the bookmark selects it as a pending cross-desktop target and `Enter`
+  switches to that desktop (by cycling Win+Ctrl+Right and checking
+  `IVirtualDesktopManager.IsWindowOnCurrentVirtualDesktop`) and activates the app.
+  `Home`/`H` toggles home, `W` toggles overview.
+- Bookmarks and their focused tile are stored in `%APPDATA%\LaptopedWM\viewstate.json`.
 
 ### In-overlay keyboard shortcuts
 
@@ -112,8 +118,8 @@ Settings → Customize → Trackpad.
 - Trackpad pan speed (50–200%)
 - Trackpad zoom speed (50–200%)
 
-Set `PRINCEWM_TRACKPAD_DEBUG=1` before launching to write short gesture diagnostics to
-`%APPDATA%\LaptopedWM\LaptopedWM.log` (the environment variable name is kept for compatibility).
+Set `LAPTOPEDWM_TRACKPAD_DEBUG=1` before launching to write short gesture diagnostics to
+`%APPDATA%\LaptopedWM\LaptopedWM.log`.
 
 ## Compiling
 
