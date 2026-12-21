@@ -30,7 +30,11 @@ previews, then switch, stack, arrange, annotate, and snap them however you want.
   groups to the right of the current canvas; select one and press Enter to switch desktop and
   activate it.
 - **Built-in auto-update.** Checks GitHub Releases, downloads `LaptopedWM.exe`, verifies the
-  release SHA-256 checksum, and relaunches into the new version.
+  release SHA-256 checksum, and relaunches into the new version. The prompt is brought to the
+  foreground even when the canvas is hidden, and the tray menu has **Check for updates…**.
+- **Reliable exit and upgrades.** Tray **Exit** restores touchpad settings and terminates the
+  process immediately, releasing the single-instance lock. The installer stops any running
+  installed or portable `LaptopedWM.exe` before replacing the files and launching the new copy.
 - **Bookmark bar.** Saved views appear as clickable `★ 1`–`★ 4` chips at the top of the overlay;
   `+ Bookmark` saves the current view. Right-click anywhere on the canvas or a tile and choose
   **Bookmark this view** to add one without remembering a shortcut.
@@ -163,6 +167,15 @@ not overlap. Hold `Shift` while dragging to move a connected cluster together (`
 
 **Settings → Customize → System** also has **Create desktop shortcut**, which creates (or
 refreshes) `LaptopedWM.lnk` on your Desktop.
+
+### Tray menu
+
+Right-click the LaptopedWM tray icon:
+
+- **Check for updates…** — checks GitHub Releases immediately, even if automatic notifications
+  were previously disabled.
+- **Exit** — restores touchpad settings, saves state, and terminates the process immediately so
+  the single-instance lock is released and the app can be launched again right away.
 
 ### Performance notes
 

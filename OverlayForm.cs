@@ -17,6 +17,7 @@ internal sealed partial class OverlayForm : Form
     private readonly NotifyIcon _tray;
 
     private static readonly Theme AppTheme = ThemeStore.Load();
+    private static int _exitRequested;
     private SettingsForm? _settings;
 
     private List<WindowItem> _items = new();
@@ -215,7 +216,8 @@ internal sealed partial class OverlayForm : Form
         var menu = new ContextMenuStrip();
         menu.Items.Add("LaptopedWM").Enabled = false;
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Exit", null, (_, _) => Application.Exit());
+        menu.Items.Add("Check for updates…", null, (_, _) => _ = CheckForUpdatesAsync(manual: true));
+        menu.Items.Add("Exit", null, (_, _) => ExitApplication());
         _tray = new NotifyIcon
         {
             Icon = appIcon ?? System.Drawing.SystemIcons.Application,
@@ -236,10 +238,26 @@ internal sealed partial class OverlayForm : Form
         updateTimer.Start();
     }
 
-    private async Task CheckForUpdatesAsync()
+    private async Task CheckForUpdatesAsync(bool manual = false)
     {
-        UpdateInfo? info = await UpdateChecker.GetUpdateAsync();
-        if (info == null) return;
+        UpdateInfo? info = await UpdateChecker.GetUpdateAsync(ignoreOptOut: manual);
+        if (info == null)
+        {
+            if (!manual) return;
+            var none = new TaskDialogPage
+            {
+                Caption = "LaptopedWM",
+                Heading = "No update available",
+                Text = $"You are running LaptopedWM {UpdateChecker.Current}.\n\n" +
+                       "No newer GitHub release was found, or the update check could not reach GitHub.",
+                Icon = TaskDialogIcon.Information,
+            };
+            none.Buttons.Add(new TaskDialogButton("OK"));
+            none.Created += (_, _) => BringTaskDialogToFront(none);
+            try { TaskDialog.ShowDialog(none); }
+            catch (Exception ex) { Core.Log.Ex("UpdateChecker.ShowUpToDate", ex); }
+            return;
+        }
 
         var page = new TaskDialogPage
         {
@@ -250,6 +268,7 @@ internal sealed partial class OverlayForm : Form
             Icon = TaskDialogIcon.Information,
             Verification = new TaskDialogVerificationCheckBox("Don't notify me about updates again"),
         };
+        page.Created += (_, _) => BringTaskDialogToFront(page);
         var install = new TaskDialogButton("Install update");
         var later = new TaskDialogButton("Later");
         var downloadPage = new TaskDialogButton("Download page");
@@ -323,7 +342,58 @@ internal sealed partial class OverlayForm : Form
         }
 
         Core.Log.Write($"UpdateChecker: handed off {info.Tag} to update helper; exiting for restart");
-        Application.Exit();
+        ExitApplication();
+    }
+
+    /// <summary>
+    /// Brings a TaskDialog above the currently active window. The update check runs from a tray
+    /// app with no visible main window, so without this the prompt can open behind the user's
+    /// current app and look like it never appeared.
+    /// </summary>
+    private static void BringTaskDialogToFront(TaskDialogPage page)
+    {
+        try
+        {
+            IntPtr h = page.BoundDialog?.Handle ?? IntPtr.Zero;
+            if (h == IntPtr.Zero) return;
+            NativeMethods.SetWindowPos(h, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_SHOWWINDOW);
+            NativeMethods.ShowWindow(h, NativeMethods.SW_SHOW);
+            NativeMethods.BringWindowToTop(h);
+            NativeMethods.SetForegroundWindow(h);
+        }
+        catch (Exception ex) { Core.Log.Ex("UpdateChecker.BringToFront", ex); }
+    }
+
+    private void ExitApplication()
+    {
+        if (Interlocked.Exchange(ref _exitRequested, 1) != 0) return;
+        Core.Log.Write("exit: requested");
+        try { _tray.Visible = false; _tray.Dispose(); } catch { }
+        try { SetDesktopIconsHidden(false); } catch { }
+        try
+        {
+            LayoutStore.Save(SavedPositions);
+            SizeStore.Save(SavedSizes);
+            PinStore.Save(_pins);
+            DrawStore.Save(_strokes);
+            SaveWorkspaces();
+        }
+        catch (Exception ex) { Core.Log.Ex("exit: save state", ex); }
+        try { DisposeTouchpad(); } catch { }
+        try { DisposeRawTouchpad(); } catch { }
+        try { SystemTouchpadSettings.Restore(); } catch (Exception ex) { Core.Log.Ex("exit: restore touchpad", ex); }
+        try { _hook.Dispose(); } catch { }
+        // Do not rely on Application.Exit/Dispose: WGC/D3D teardown can stall and leave the
+        // process (and its single-instance mutex) alive after the tray Exit command.
+        Core.Log.Write("exit: terminating process");
+        Environment.Exit(0);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        base.OnFormClosing(e);
+        if (!e.Cancel) ExitApplication();
     }
 
     private static void ShowUpdateError(string message, string releaseUrl)
@@ -338,6 +408,7 @@ internal sealed partial class OverlayForm : Form
         var download = new TaskDialogButton("Open download page");
         page.Buttons.Add(download);
         page.Buttons.Add(new TaskDialogButton("Close"));
+        page.Created += (_, _) => BringTaskDialogToFront(page);
         TaskDialogButton result;
         try { result = TaskDialog.ShowDialog(page); }
         catch (Exception ex) { Core.Log.Ex("UpdateChecker.ShowErrorDialog", ex); return; }

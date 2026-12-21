@@ -52,9 +52,13 @@ internal static class UpdateChecker
     }
 
     /// <summary>Fetches the latest GitHub release and returns it if it is newer and ships an exe asset.</summary>
-    public static async Task<UpdateInfo?> GetUpdateAsync()
+    public static async Task<UpdateInfo?> GetUpdateAsync(bool ignoreOptOut = false)
     {
-        if (OptedOut) return null;
+        if (OptedOut && !ignoreOptOut)
+        {
+            Log.Write("UpdateChecker: automatic update check skipped (updates-disabled opt-out)");
+            return null;
+        }
         try
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
