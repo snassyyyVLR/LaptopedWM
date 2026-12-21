@@ -33,7 +33,9 @@ internal sealed class WindowCapture : IDisposable
     private ID3D11Texture2D? _pending;
     private ID3D11Texture2D? _good;
     private ID2D1Bitmap1? _goodBitmap;
+    private ID2D1Bitmap1? _goodTargetBitmap;
     private ID3D11Texture2D? _probe;
+    private bool _goodIsScaled;
 
     private bool _hasPending, _hasGood, _probePending, _pendingBlack;
     private bool _disposed;
@@ -41,6 +43,35 @@ internal sealed class WindowCapture : IDisposable
     private int _emptyUpdates;
 
     public ID2D1Bitmap? Bitmap => _goodBitmap;
+
+    public float PreviewScale { get; private set; } = 1f;
+
+    internal static float ClampPreviewScale(float scale)
+    {
+        if (float.IsNaN(scale)) return 1f;
+        return Math.Clamp(scale, 0.25f, 1f);
+    }
+
+    internal static (int Width, int Height) ScaleSize(int width, int height, float scale)
+    {
+        if (float.IsNaN(scale) || scale <= 0f) return (1, 1);
+        int w = Math.Max(1, (int)Math.Round(width * (double)scale, MidpointRounding.AwayFromZero));
+        int h = Math.Max(1, (int)Math.Round(height * (double)scale, MidpointRounding.AwayFromZero));
+        return (w, h);
+    }
+
+    /// <summary>Changes the preview output resolution factor ([0.25, 1.0]). The frame pool and
+    /// scratch textures stay at full content size; only the exposed good texture is resized.
+    /// Invalidates the output so the next Update recreates it from the retained pending frame.</summary>
+    public void SetPreviewScale(float scale)
+    {
+        float clamped = ClampPreviewScale(scale);
+        if (MathF.Abs(clamped - PreviewScale) < 0.0005f) return;
+        PreviewScale = clamped;
+        ReleaseGood();
+        _hasGood = false;
+        _contentStart = 0;
+    }
 
     public bool IsClosed => _closed;
 
@@ -166,9 +197,21 @@ internal sealed class WindowCapture : IDisposable
 
         if (NativeMethods.IsIconic(Hwnd) || NativeMethods.IsWindowCloaked(Hwnd)) return;
 
+        if (_hasPending && _pending != null && _good == null)
+        {
+            // Output was invalidated (e.g. preview scale changed) while the pending frame is
+            // still valid, so recreate the output at the new size without waiting for WGC to
+            // deliver another frame (static windows may not repaint).
+            var pd = _pending.Description;
+            EnsureGood((int)pd.Width, (int)pd.Height, pd.Format);
+        }
+
         if (_hasPending && _pending != null && _good != null && !_pendingBlack)
         {
-            _ctx.CopyResource(_good, _pending);
+            if (_goodIsScaled)
+                BlitScaled();
+            else
+                _ctx.CopyResource(_good, _pending);
             if (!_hasGood) _contentStart = Stopwatch.GetTimestamp();
             _hasGood = true;
             _emptyUpdates = 0;
@@ -275,24 +318,6 @@ internal sealed class WindowCapture : IDisposable
             MiscFlags = ResourceOptionFlags.None,
         };
 
-        bool goodMatches = _good != null &&
-                           _good.Description.Width == (uint)width &&
-                           _good.Description.Height == (uint)height &&
-                           _good.Description.Format == format;
-        if (!goodMatches)
-        {
-            _goodBitmap?.Dispose(); _goodBitmap = null;
-            _good?.Dispose(); _good = null;
-            _hasGood = false;
-            _hasPending = _probePending = _pendingBlack = false;
-
-            _good = _d3d.CreateTexture2D(desc);
-            using var surface = _good.QueryInterface<IDXGISurface>();
-            var props = new BitmapProperties1(
-                new PixelFormat(Format.B8G8R8A8_UNorm, AlphaMode.Ignore), 96f, 96f, BitmapOptions.None);
-            _goodBitmap = _d2d.CreateBitmapFromDxgiSurface(surface, props);
-        }
-
         if (_pending == null ||
             _pending.Description.Width != (uint)width ||
             _pending.Description.Height != (uint)height ||
@@ -301,10 +326,16 @@ internal sealed class WindowCapture : IDisposable
             _pending?.Dispose();
             _pending = _d3d.CreateTexture2D(desc);
             _hasPending = false;
+            _probePending = false;
+            _pendingBlack = false;
         }
 
-        if (_probe == null)
+        if (_probe == null ||
+            _probe.Description.Width != 8 ||
+            _probe.Description.Height != 8 ||
+            _probe.Description.Format != format)
         {
+            _probe?.Dispose();
             var probeDesc = new Texture2DDescription
             {
                 Width = 8,
@@ -320,6 +351,116 @@ internal sealed class WindowCapture : IDisposable
             };
             _probe = _d3d.CreateTexture2D(probeDesc);
             _probePending = false;
+        }
+
+        if (EnsureGood(width, height, format))
+        {
+            // Output was recreated (source size/format or scale path changed). The pending frame
+            // is overwritten right after this call, so drop its stale flags.
+            _hasPending = false;
+            _probePending = false;
+            _pendingBlack = false;
+        }
+    }
+
+    /// <summary>Ensures the output texture (and its sampling/target bitmaps) exists at the
+    /// preview-scaled size for the given source size/format. Returns true when recreated.</summary>
+    private bool EnsureGood(int srcWidth, int srcHeight, Format format)
+    {
+        bool useScale = PreviewScale < 0.999f;
+        var (gw, gh) = ScaleSize(srcWidth, srcHeight, PreviewScale);
+        bool matches = _good != null &&
+                       _good.Description.Width == (uint)gw &&
+                       _good.Description.Height == (uint)gh &&
+                       _good.Description.Format == format &&
+                       _goodIsScaled == useScale;
+        if (matches) return false;
+
+        ReleaseGood();
+        _hasGood = false;
+
+        var goodDesc = new Texture2DDescription
+        {
+            Width = (uint)gw,
+            Height = (uint)gh,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = format,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default,
+            BindFlags = useScale
+                ? BindFlags.ShaderResource | BindFlags.RenderTarget
+                : BindFlags.ShaderResource,
+            CPUAccessFlags = CpuAccessFlags.None,
+            MiscFlags = ResourceOptionFlags.None,
+        };
+
+        try
+        {
+            _good = _d3d.CreateTexture2D(goodDesc);
+            using var surface = _good.QueryInterface<IDXGISurface>();
+            var sampleProps = new BitmapProperties1(
+                new PixelFormat(Format.B8G8R8A8_UNorm, AlphaMode.Ignore), 96f, 96f, BitmapOptions.None);
+            _goodBitmap = _d2d.CreateBitmapFromDxgiSurface(surface, sampleProps);
+            if (useScale)
+            {
+                var targetProps = new BitmapProperties1(
+                    new PixelFormat(Format.B8G8R8A8_UNorm, AlphaMode.Ignore), 96f, 96f, BitmapOptions.Target);
+                _goodTargetBitmap = _d2d.CreateBitmapFromDxgiSurface(surface, targetProps);
+            }
+            _goodIsScaled = useScale;
+        }
+        catch
+        {
+            ReleaseGood();
+            _hasGood = false;
+            throw;
+        }
+
+        return true;
+    }
+
+    private void ReleaseGood()
+    {
+        _goodBitmap?.Dispose(); _goodBitmap = null;
+        _goodTargetBitmap?.Dispose(); _goodTargetBitmap = null;
+        _good?.Dispose(); _good = null;
+        _goodIsScaled = false;
+    }
+
+    /// <summary>Draws the full-resolution pending frame into the scaled good texture with
+    /// Direct2D. Runs on the UI thread; the shared D2D context's render target is saved and
+    /// restored around the offscreen draw.</summary>
+    private void BlitScaled()
+    {
+        if (_pending == null || _good == null || _goodTargetBitmap == null)
+            throw new InvalidOperationException("Scaled preview blit requires pending, good and target textures.");
+
+        using var srcSurface = _pending.QueryInterface<IDXGISurface>();
+        var srcProps = new BitmapProperties1(
+            new PixelFormat(Format.B8G8R8A8_UNorm, AlphaMode.Ignore), 96f, 96f, BitmapOptions.None);
+        using var srcBitmap = _d2d.CreateBitmapFromDxgiSurface(srcSurface, srcProps);
+
+        var gd = _good.Description;
+        var pd = _pending.Description;
+        var destRect = new Vortice.Mathematics.Rect(0f, 0f, (float)gd.Width, (float)gd.Height);
+        var srcRect = new Vortice.Mathematics.Rect(0f, 0f, (float)pd.Width, (float)pd.Height);
+
+        // The Renderer keeps its swap-chain target bound on this shared context across frames,
+        // so restore whatever target was bound instead of leaving it null.
+        using ID2D1Image? previousTarget = _d2d.Target;
+        _d2d.Target = _goodTargetBitmap;
+        try
+        {
+            _d2d.BeginDraw();
+            _d2d.Transform = System.Numerics.Matrix3x2.Identity;
+            ((ID2D1RenderTarget)_d2d).DrawBitmap(srcBitmap, destRect, 1f,
+                BitmapInterpolationMode.Linear, srcRect);
+            _d2d.EndDraw();
+        }
+        finally
+        {
+            _d2d.Target = previousTarget;
         }
     }
 
@@ -369,6 +510,7 @@ internal sealed class WindowCapture : IDisposable
         try { _session?.Dispose(); } catch { }
         try { _pool?.Dispose(); } catch { }
         _goodBitmap?.Dispose();
+        _goodTargetBitmap?.Dispose();
         _pending?.Dispose();
         _good?.Dispose();
         _probe?.Dispose();

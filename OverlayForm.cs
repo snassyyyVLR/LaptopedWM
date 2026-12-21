@@ -236,35 +236,110 @@ internal sealed partial class OverlayForm : Form
 
     private async Task CheckForUpdatesAsync()
     {
-        string? tag = await UpdateChecker.GetNewerTagAsync();
-        if (tag == null) return;
+        UpdateInfo? info = await UpdateChecker.GetUpdateAsync();
+        if (info == null) return;
 
         var page = new TaskDialogPage
         {
             Caption = "LaptopedWM",
-            Heading = $"Update available: {tag}",
-            Text = "A newer version of LaptopedWM is available on GitHub.",
+            Heading = $"Update available: {info.Tag}",
+            Text = "A newer version of LaptopedWM is available on GitHub.\n\n" +
+                   "Install it now? LaptopedWM will restart automatically after the update is verified and applied.",
             Icon = TaskDialogIcon.Information,
             Verification = new TaskDialogVerificationCheckBox("Don't notify me about updates again"),
         };
-        var download = new TaskDialogButton("Download");
-        page.Buttons.Add(download);
-        page.Buttons.Add(new TaskDialogButton("Later"));
+        var install = new TaskDialogButton("Install update");
+        var later = new TaskDialogButton("Later");
+        var downloadPage = new TaskDialogButton("Download page");
+        page.Buttons.Add(install);
+        page.Buttons.Add(later);
+        page.Buttons.Add(downloadPage);
 
         TaskDialogButton result;
         try { result = TaskDialog.ShowDialog(page); }
         catch (Exception ex) { Core.Log.Ex("UpdateChecker.ShowDialog", ex); return; }
 
         if (page.Verification.Checked) UpdateChecker.DisableForever();
-        if (result == download)
+        if (result == downloadPage)
+            OpenReleasePage(info.ReleaseUrl);
+        else if (result == install)
+            await InstallUpdateAsync(info);
+    }
+
+    private static void OpenReleasePage(string url)
+    {
+        try
         {
-            try
-            {
-                System.Diagnostics.Process.Start(
-                    new System.Diagnostics.ProcessStartInfo(UpdateChecker.ReleasesUrl) { UseShellExecute = true });
-            }
-            catch (Exception ex) { Core.Log.Ex("UpdateChecker.OpenUrl", ex); }
+            System.Diagnostics.Process.Start(
+                new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
         }
+        catch (Exception ex) { Core.Log.Ex("UpdateChecker.OpenUrl", ex); }
+    }
+
+    private async Task InstallUpdateAsync(UpdateInfo info)
+    {
+        string dest = Path.Combine(Path.GetTempPath(), $"LaptopedWM-update-{info.Version}.exe");
+        try { if (File.Exists(dest)) File.Delete(dest); }
+        catch (Exception ex) { Core.Log.Ex("UpdateChecker.DeleteOldDownload", ex); }
+
+        using var dlg = new UpdateDownloadDialog(info.Tag);
+        using var cts = new System.Threading.CancellationTokenSource();
+        dlg.CancelRequested += () => cts.Cancel();
+        dlg.Show();
+
+        try
+        {
+            var progress = new Progress<double>(dlg.SetProgress);
+            await UpdateChecker.DownloadUpdateAsync(info, dest, progress, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            dlg.Finish();
+            return;
+        }
+        catch (Exception ex)
+        {
+            dlg.Finish();
+            Core.Log.Ex("UpdateChecker.DownloadUpdate", ex);
+            ShowUpdateError($"The update could not be downloaded or verified.\n\n{ex.Message}", info.ReleaseUrl);
+            return;
+        }
+
+        dlg.Finish();
+
+        string? target = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(target) || !File.Exists(target))
+        {
+            ShowUpdateError("Could not locate the running LaptopedWM.exe, so the update cannot be applied automatically.", info.ReleaseUrl);
+            return;
+        }
+
+        if (!UpdateInstaller.StartHelper(dest, target, Environment.ProcessId))
+        {
+            ShowUpdateError("The update was downloaded and verified, but the updater helper could not be started.", info.ReleaseUrl);
+            return;
+        }
+
+        Core.Log.Write($"UpdateChecker: handed off {info.Tag} to update helper; exiting for restart");
+        Application.Exit();
+    }
+
+    private static void ShowUpdateError(string message, string releaseUrl)
+    {
+        var page = new TaskDialogPage
+        {
+            Caption = "LaptopedWM",
+            Heading = "Update failed",
+            Text = message,
+            Icon = TaskDialogIcon.Error,
+        };
+        var download = new TaskDialogButton("Open download page");
+        page.Buttons.Add(download);
+        page.Buttons.Add(new TaskDialogButton("Close"));
+        TaskDialogButton result;
+        try { result = TaskDialog.ShowDialog(page); }
+        catch (Exception ex) { Core.Log.Ex("UpdateChecker.ShowErrorDialog", ex); return; }
+        if (result == download) OpenReleasePage(releaseUrl);
     }
 
     private static System.Drawing.Icon? LoadAppIcon()
@@ -362,7 +437,35 @@ internal sealed partial class OverlayForm : Form
             return mru != int.MaxValue ? mru : Mru.Count + scan;
         }
         _items = _items.OrderBy(Rank).ToList();
+
+        // Other virtual desktops are shown as a compact shelf of snapshot/icon previews to the
+        // right of the current canvas, with one labelled group per desktop. They are selectable
+        // like normal tiles, but have no live capture session (WGC cannot capture cloaked windows).
+        List<WindowItem> otherItems = BuildOtherDesktopItems(WindowScanner.ScanOtherDesktops(Handle));
+        if (otherItems.Count > 0) _items.AddRange(otherItems);
+
         SyncWorkspaces();
+    }
+
+    private List<WindowItem> BuildOtherDesktopItems(List<WindowItem> otherRaw)
+    {
+        var result = new List<WindowItem>();
+        if (otherRaw.Count == 0) return result;
+
+        var groups = otherRaw
+            .GroupBy(it => it.DesktopId ?? Guid.Empty)
+            .OrderBy(g => g.Min(it => it.DesktopIndex < 0 ? int.MaxValue : it.DesktopIndex))
+            .Select(g =>
+            {
+                var stacked = Grouper.Stack(g.ToList(), Mru, _promoted);
+                foreach (var it in stacked) DesktopShelf.SizeTile(it);
+                return stacked;
+            })
+            .ToList();
+
+        DesktopShelf.PlaceGroups(groups, _items);
+        foreach (var group in groups) result.AddRange(group);
+        return result;
     }
 
     private List<(Vector2 pos, Vector2 size)> Obstacles(object? exclude)
@@ -696,6 +799,7 @@ internal sealed partial class OverlayForm : Form
 
         foreach (var it in _items)
         {
+            if (it.IsOtherDesktop) continue; // workspaces describe the current desktop canvas
             var ws = WorkspaceOf(it.AppKey);
             if (ws == null) continue;
             if (!ws.Info.TryGetValue(it.AppKey, out var gi)) { gi = new GhostInfo(); ws.Info[it.AppKey] = gi; }
@@ -911,6 +1015,7 @@ internal sealed partial class OverlayForm : Form
         _hoverClose = false;
         BuildItems();
         _captures?.Sync(_allWindows);
+        ApplyPreviewScale();
         _selected = was != null ? _items.FindIndex(i => i.AppKey == was) : -1;
         if (_selected < 0) _selected = _items.Count > 0 ? 0 : -1;
 
@@ -940,6 +1045,23 @@ internal sealed partial class OverlayForm : Form
         if (_selected < 0) _selected = _items.Count > 0 ? 0 : -1;
         _captures?.Sync(_allWindows);
         RefreshBookmarkCards();
+        ApplyPreviewScale();
+    }
+
+    /// <summary>
+    /// Downscale live preview textures once the number of distinct open apps reaches the
+    /// configured threshold. Recomputed whenever the window set or settings change.
+    /// </summary>
+    private void ApplyPreviewScale()
+    {
+        if (_captures == null) return;
+        int apps = _allWindows.Select(it => it.AppKey).Distinct(StringComparer.Ordinal).Count();
+        int threshold = Math.Clamp(AppTheme.PreviewDownscaleThreshold, 2, 30);
+        bool downscale = AppTheme.DownscalePreviews && apps > threshold;
+        float scale = downscale
+            ? Math.Clamp(AppTheme.PreviewDownscalePercent, 25, 100) / 100f
+            : 1f;
+        _captures.SetPreviewScale(scale);
     }
 
     private void ShowCanvas()
@@ -1015,6 +1137,7 @@ internal sealed partial class OverlayForm : Form
             _captures.Sync(_allWindows);
             _captures.RefreshAll();
             _captures.ResetHeal();
+            ApplyPreviewScale();
             SyncWallpaper();
 
             _captures.Update();
@@ -1121,7 +1244,9 @@ internal sealed partial class OverlayForm : Form
 
         WindowItem it = _items[index];
         _commitTargetHwnd = it.Hwnd;
-        if (TryFramePerfect(it, out Vector2 center, out float zoom))
+        if (it.IsOtherDesktop)
+            _commitElapsed = CommitDuration; // switch immediately; there is no on-screen frame to zoom into
+        else if (TryFramePerfect(it, out Vector2 center, out float zoom))
             _camera.TweenTo(center, zoom, CommitDuration, easeOut: true);
         else
             _camera.FocusFill(it, CommitDuration);
@@ -1346,6 +1471,7 @@ internal sealed partial class OverlayForm : Form
         {
             _renderer?.ApplyTheme(AppTheme); ApplyTunables(); SyncWallpaper(true);
             ApplyHotkeys();
+            ApplyPreviewScale();
             ApplySystemTouchpadTakeover();
             if (!AppTheme.ShowPaintButton) { _draw.Active = false; _drawing = null; }
         };
@@ -1562,6 +1688,7 @@ internal sealed partial class OverlayForm : Form
     private void OnSwipeSwitchApps(bool back)
     {
         if (_committing) return;
+        if (!AppTheme.TrackpadEnabled || !AppTheme.GestureThreeFingerSwipes) return;
         StartSwipeSwitching();
         DismissExplorerSwitcher();
         if (!_open) OnAltTab(false);
@@ -1571,6 +1698,7 @@ internal sealed partial class OverlayForm : Form
     private void OnSwipeStep(bool back)
     {
         if (!_open || _committing) return;
+        if (!AppTheme.TrackpadEnabled || !AppTheme.GestureThreeFingerSwipes) return;
         CycleSelection(back);
     }
 
@@ -1579,6 +1707,7 @@ internal sealed partial class OverlayForm : Form
         if (!_swipeSwitching) return;
         StopSwipeSwitching();
         if (!_open || _committing) return;
+        if (!AppTheme.TrackpadEnabled || !AppTheme.GestureThreeFingerSwipes) return;
         if (_selected >= 0) BeginCommit(_selected);
         else CloseOverlay(false);
     }
@@ -1587,12 +1716,13 @@ internal sealed partial class OverlayForm : Form
     {
         if (!_swipeSwitching) return;
         StopSwipeSwitching();
-        if (_open) CloseOverlay(false);
+        if (_open && AppTheme.TrackpadEnabled && AppTheme.GestureThreeFingerSwipes) CloseOverlay(false);
     }
 
     private void OnSwipeUp()
     {
         if (_committing) return;
+        if (!AppTheme.TrackpadEnabled || !AppTheme.GestureThreeFingerSwipes) return;
 
         // Closed: three-finger swipe up replaces Task View with LaptopedWM's overview (matching
         // the Windows "Task View" gesture). If the shell's Task View still appears, the swipe
@@ -1612,6 +1742,7 @@ internal sealed partial class OverlayForm : Form
     private void OnSwipeDown()
     {
         if (_committing) return;
+        if (!AppTheme.TrackpadEnabled || !AppTheme.GestureThreeFingerSwipes) return;
         if (!_open)
         {
             // Windows' native 3-finger slide is disabled during takeover, so keep "swipe down =
@@ -1643,6 +1774,7 @@ internal sealed partial class OverlayForm : Form
         // (focus-nearest / pinch / overview / home). Left/right while closed stay Windows'
         // virtual-desktop switch; up/down open LaptopedWM's overview.
         if (_open || _committing) return;
+        if (!AppTheme.TrackpadEnabled || !AppTheme.GestureFourFingerSwipes) return;
         if (dir is NavKey.Left or NavKey.Right) return;
         StartSwipeSwitching();
         OnAltTab(false);
@@ -1654,6 +1786,7 @@ internal sealed partial class OverlayForm : Form
         // Four-finger tap while closed: open LaptopedWM in overview instead of leaving it to the
         // shell's notification surface. While open, the controller handles the four-finger tap.
         if (_open || _committing) return;
+        if (!AppTheme.TrackpadEnabled || !AppTheme.GestureFourFingerTap) return;
         StartSwipeSwitching();
         OnAltTab(false);
         if (_open) ToggleOverview();
@@ -1674,6 +1807,7 @@ internal sealed partial class OverlayForm : Form
     private void OnTouchpadHomeToggle()
     {
         if (!_open || _committing || _editingPin != null) return;
+        if (!AppTheme.TrackpadEnabled || !AppTheme.GestureThreeFingerSwipes) return;
         ToggleHome();
     }
 
@@ -1800,65 +1934,56 @@ internal sealed partial class OverlayForm : Form
 
         if (_editingPin != null) { base.OnKeyDown(e); return; }
 
-        bool handled = true;
-        switch (e.KeyCode)
+        int mods = CurrentModifiers();
+        if (ShortcutResolver.TryMatch(AppTheme, mods, e.KeyCode, out string action))
         {
-            case Keys.W:
-                ToggleOverview();
-                break;
-            case Keys.Home:
-            case Keys.H:
-                ToggleHome();
-                break;
-            case Keys.D1:
-            case Keys.NumPad1:
-                if (e.Shift) SaveBookmark(1); else JumpBookmark(1);
-                break;
-            case Keys.D2:
-            case Keys.NumPad2:
-                if (e.Shift) SaveBookmark(2); else JumpBookmark(2);
-                break;
-            case Keys.D3:
-            case Keys.NumPad3:
-                if (e.Shift) SaveBookmark(3); else JumpBookmark(3);
-                break;
-            case Keys.D4:
-            case Keys.NumPad4:
-                if (e.Shift) SaveBookmark(4); else JumpBookmark(4);
-                break;
-            case Keys.M:
-            case Keys.F:
+            ExecuteShortcut(action);
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            return;
+        }
+        base.OnKeyDown(e);
+    }
+
+    private static int CurrentModifiers()
+    {
+        var m = ModifierKeys;
+        int mods = 0;
+        if ((m & Keys.Alt) != 0) mods |= AltTabHook.ModAlt;
+        if ((m & Keys.Control) != 0) mods |= AltTabHook.ModCtrl;
+        if ((m & Keys.Shift) != 0) mods |= AltTabHook.ModShift;
+        if ((NativeMethods.GetAsyncKeyState((int)NativeMethods.VK_LWIN) & 0x8000) != 0 ||
+            (NativeMethods.GetAsyncKeyState((int)NativeMethods.VK_RWIN) & 0x8000) != 0)
+            mods |= AltTabHook.ModWin;
+        return mods;
+    }
+
+    private void ExecuteShortcut(string action)
+    {
+        switch (action)
+        {
+            case "overview": ToggleOverview(); break;
+            case "home": ToggleHome(); break;
+            case "focus_fill":
                 if (_selected >= 0) _camera.FocusFill(_items[_selected], 0.28f);
                 break;
-            case Keys.C:
+            case "center":
                 if (_selected >= 0) _camera.CenterOn(_items[_selected].WorldCenter);
                 break;
-            case Keys.D0:
-            case Keys.NumPad0:
-            case Keys.Z:
-                _camera.ResetZoom();
-                break;
-            case Keys.Oemplus:
-            case Keys.Add:
-                _camera.ZoomStep(1.18f);
-                break;
-            case Keys.OemMinus:
-            case Keys.Subtract:
-                _camera.ZoomStep(1f / 1.18f);
-                break;
-            case Keys.R:
-                RearrangeAll();
-                break;
-            case Keys.F12:
-                TakeScreenshot();
-                break;
-            default:
-                handled = false;
-                break;
+            case "zoom_in": _camera.ZoomStep(1.18f); break;
+            case "zoom_out": _camera.ZoomStep(1f / 1.18f); break;
+            case "zoom_reset": _camera.ResetZoom(); break;
+            case "rearrange": RearrangeAll(); break;
+            case "screenshot": TakeScreenshot(); break;
+            case "bookmark_jump_1": JumpBookmark(1); break;
+            case "bookmark_jump_2": JumpBookmark(2); break;
+            case "bookmark_jump_3": JumpBookmark(3); break;
+            case "bookmark_jump_4": JumpBookmark(4); break;
+            case "bookmark_save_1": SaveBookmark(1); break;
+            case "bookmark_save_2": SaveBookmark(2); break;
+            case "bookmark_save_3": SaveBookmark(3); break;
+            case "bookmark_save_4": SaveBookmark(4); break;
         }
-
-        if (handled) { e.Handled = true; e.SuppressKeyPress = true; }
-        else base.OnKeyDown(e);
     }
 
     protected override void OnKeyPress(KeyPressEventArgs e)

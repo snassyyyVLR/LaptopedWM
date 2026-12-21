@@ -343,6 +343,7 @@ internal sealed partial class OverlayForm
         try
         {
             if (!AppTheme.TrackpadEnabled) return;
+            if (!AppTheme.GestureThreeFingerPinch) return;
             if (!float.IsFinite(scale) || scale <= 0.01f || scale > 100f) return;
             float speed = Math.Clamp(AppTheme.TrackpadZoomSpeed, 50, 200) / 100f;
             float factor = MathF.Pow(scale, speed);
@@ -401,6 +402,7 @@ internal sealed partial class OverlayForm
         try
         {
             if (!AppTheme.TrackpadEnabled) return;
+            if (!AppTheme.GestureFourFingerSwipes) return;
             TouchpadDebug.Write($"swipe {dir}");
             if (dir is NavKey.Left or NavKey.Right or NavKey.Up or NavKey.Down)
                 MoveSelection(dir);
@@ -414,6 +416,7 @@ internal sealed partial class OverlayForm
         try
         {
             if (!AppTheme.TrackpadEnabled) return;
+            if (!AppTheme.GestureFourFingerPinch) return;
             TouchpadDebug.Write("pinch in -> ToggleOverview");
             ToggleOverview();
         }
@@ -426,6 +429,7 @@ internal sealed partial class OverlayForm
         try
         {
             if (!AppTheme.TrackpadEnabled) return;
+            if (!AppTheme.GestureFourFingerPinch) return;
             TouchpadDebug.Write("pinch out -> ToggleHome");
             ToggleHome();
         }
@@ -439,8 +443,8 @@ internal sealed partial class OverlayForm
         {
             if (!AppTheme.TrackpadEnabled) return;
             TouchpadDebug.Write($"tap fingers={fingers}");
-            if (fingers == 3) CenterSelected();
-            else if (fingers == 4) ToggleOverview();
+            if (fingers == 3 && AppTheme.GestureThreeFingerTap) CenterSelected();
+            else if (fingers == 4 && AppTheme.GestureFourFingerTap) ToggleOverview();
         }
         catch (Exception ex) { Log.Ex("OnTouchpadTap", ex); }
     }

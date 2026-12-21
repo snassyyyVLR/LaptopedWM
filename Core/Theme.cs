@@ -2,6 +2,12 @@ using Vortice.Mathematics;
 
 namespace LaptopedWM.Core;
 
+internal sealed class KeyChord
+{
+    public int Mods { get; set; }
+    public int Key { get; set; }
+}
+
 internal sealed class Theme
 {
     public int Background { get; set; } = Rgb(17, 18, 22);
@@ -36,6 +42,10 @@ internal sealed class Theme
     public int MoveLeftKey { get; set; } = 0x25;
     public int MoveRightKey { get; set; } = 0x27;
 
+    // Configurable in-canvas shortcuts (AltTabHook captures the chord). Mods use the same bit
+    // layout as AltTabHook.ModAlt/ModCtrl/ModShift/ModWin.
+    public Dictionary<string, KeyChord> Shortcuts { get; set; } = DefaultShortcuts();
+
     // Laptop / precision-touchpad behavior.
     public bool TrackpadEnabled { get; set; } = true;
     public int TrackpadPanSpeed { get; set; } = 100;
@@ -43,6 +53,18 @@ internal sealed class Theme
     public bool TrackpadMomentum { get; set; } = true;
     public bool WheelZooms { get; set; } = false;
     public bool TakeOverSystemTouchpadGestures { get; set; } = true;
+    public bool GestureThreeFingerSwipes { get; set; } = true;
+    public bool GestureFourFingerSwipes { get; set; } = true;
+    public bool GestureFourFingerPinch { get; set; } = true;
+    public bool GestureFourFingerTap { get; set; } = true;
+    public bool GestureThreeFingerTap { get; set; } = true;
+    public bool GestureThreeFingerPinch { get; set; } = true;
+
+    // Preview downscaling: when more than PreviewDownscaleThreshold windows are open, captured
+    // preview textures are scaled down to save GPU memory and bandwidth.
+    public bool DownscalePreviews { get; set; } = true;
+    public int PreviewDownscaleThreshold { get; set; } = 8;
+    public int PreviewDownscalePercent { get; set; } = 50;
 
     public bool UseWallpaper { get; set; } = false;
     public bool ShowDesktopIcons { get; set; } = false;
@@ -51,6 +73,56 @@ internal sealed class Theme
     public int TintStrength { get; set; } = 35;
 
     public static int Rgb(int r, int g, int b) => (r << 16) | (g << 8) | b;
+
+    public static Dictionary<string, KeyChord> DefaultShortcuts()
+    {
+        static KeyChord C(int mods, int key) => new() { Mods = mods, Key = key };
+        return new Dictionary<string, KeyChord>(StringComparer.Ordinal)
+        {
+            ["overview"] = C(0, 0x57),            // W
+            ["home"] = C(0, 0x48),                // H (Home is a legacy alias while unchanged)
+            ["focus_fill"] = C(0, 0x46),          // F (M is a legacy alias while unchanged)
+            ["center"] = C(0, 0x43),              // C
+            ["zoom_in"] = C(0, 0xBB),             // =
+            ["zoom_out"] = C(0, 0xBD),            // -
+            ["zoom_reset"] = C(0, 0x30),          // 0
+            ["rearrange"] = C(0, 0x52),           // R
+            ["screenshot"] = C(0, 0x7B),          // F12
+            ["bookmark_jump_1"] = C(0, 0x31),     // 1
+            ["bookmark_jump_2"] = C(0, 0x32),     // 2
+            ["bookmark_jump_3"] = C(0, 0x33),     // 3
+            ["bookmark_jump_4"] = C(0, 0x34),     // 4
+            ["bookmark_save_1"] = C(4, 0x31),     // Shift+1
+            ["bookmark_save_2"] = C(4, 0x32),     // Shift+2
+            ["bookmark_save_3"] = C(4, 0x33),     // Shift+3
+            ["bookmark_save_4"] = C(4, 0x34),     // Shift+4
+        };
+    }
+
+    public KeyChord GetShortcut(string id)
+    {
+        if (Shortcuts != null && Shortcuts.TryGetValue(id, out var chord) && chord != null && chord.Key != 0)
+            return chord;
+        return DefaultShortcuts()[id];
+    }
+
+    public void SetShortcut(string id, int mods, int key)
+    {
+        Shortcuts ??= DefaultShortcuts();
+        Shortcuts[id] = new KeyChord { Mods = mods, Key = key };
+    }
+
+    public void ResetShortcuts() => Shortcuts = DefaultShortcuts();
+
+    /// <summary>Adds defaults for any shortcut missing from older or hand-edited theme.json files.</summary>
+    public void EnsureShortcuts()
+    {
+        var defaults = DefaultShortcuts();
+        Shortcuts ??= new Dictionary<string, KeyChord>(StringComparer.Ordinal);
+        foreach (var (id, chord) in defaults)
+            if (!Shortcuts.TryGetValue(id, out var cur) || cur == null || cur.Key == 0)
+                Shortcuts[id] = chord;
+    }
 
     public static Color4 ToColor4(int rgb, float alpha = 1f)
     {
@@ -91,12 +163,23 @@ internal sealed class Theme
         MoveDownKey = MoveDownKey,
         MoveLeftKey = MoveLeftKey,
         MoveRightKey = MoveRightKey,
+        Shortcuts = Shortcuts.ToDictionary(kv => kv.Key,
+            kv => new KeyChord { Mods = kv.Value.Mods, Key = kv.Value.Key }),
         TrackpadEnabled = TrackpadEnabled,
         TrackpadPanSpeed = TrackpadPanSpeed,
         TrackpadZoomSpeed = TrackpadZoomSpeed,
         TrackpadMomentum = TrackpadMomentum,
         WheelZooms = WheelZooms,
         TakeOverSystemTouchpadGestures = TakeOverSystemTouchpadGestures,
+        GestureThreeFingerSwipes = GestureThreeFingerSwipes,
+        GestureFourFingerSwipes = GestureFourFingerSwipes,
+        GestureFourFingerPinch = GestureFourFingerPinch,
+        GestureFourFingerTap = GestureFourFingerTap,
+        GestureThreeFingerTap = GestureThreeFingerTap,
+        GestureThreeFingerPinch = GestureThreeFingerPinch,
+        DownscalePreviews = DownscalePreviews,
+        PreviewDownscaleThreshold = PreviewDownscaleThreshold,
+        PreviewDownscalePercent = PreviewDownscalePercent,
         UseWallpaper = UseWallpaper,
         ShowDesktopIcons = ShowDesktopIcons,
         BlurAmount = BlurAmount,

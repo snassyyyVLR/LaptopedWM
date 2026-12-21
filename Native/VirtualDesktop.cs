@@ -161,7 +161,7 @@ internal static class VirtualDesktop
         return IsWindowOnCurrentDesktop(hwnd) == true;
     }
 
-    private static (List<Guid> order, Guid? current) ReadDesktopOrder()
+    public static (List<Guid> order, Guid? current) ReadDesktopOrder()
     {
         var order = new List<Guid>();
         Guid? current = null;

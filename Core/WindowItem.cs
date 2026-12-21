@@ -16,6 +16,13 @@ internal sealed class WindowItem
 
     public bool IsMinimized { get; set; }
 
+    // Virtual-desktop grouping. Windows on other desktops are display-only previews (they have
+    // no live capture session); committing one switches desktop and activates the real window.
+    public bool IsOtherDesktop { get; set; }
+    public Guid? DesktopId { get; set; }
+    public string? DesktopLabel { get; set; }
+    public int DesktopIndex { get; set; } = -1;
+
     public int StackCount { get; set; } = 1;
 
     public List<IntPtr> StackHwnds { get; set; } = new();

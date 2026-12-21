@@ -7,8 +7,20 @@ namespace LaptopedWM;
 internal static class Program
 {
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
+        // Update helper mode: this process was launched from the downloaded exe as
+        // `--apply-update "<targetExePath>" <oldPid>`. Handle it before the single-instance
+        // mutex (the old instance may still be exiting) and before normal UI initialization.
+        if (args.Length >= 2 && args[0] == "--apply-update")
+        {
+            string targetPath = args[1];
+            int oldPid = -1;
+            if (args.Length >= 3) int.TryParse(args[2], out oldPid);
+            UpdateInstaller.ApplyUpdate(targetPath, oldPid);
+            return;
+        }
+
         // One resident instance only: duplicate launchers would fight over hooks, raw input,
         // and the touchpad gesture controller.
         using var singleInstance = new Mutex(true, @"Local\LaptopedWM.SingleInstance", out bool isNew);

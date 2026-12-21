@@ -13,7 +13,11 @@ internal static class ThemeStore
         try
         {
             if (File.Exists(FilePath))
-                return JsonSerializer.Deserialize<Theme>(File.ReadAllText(FilePath)) ?? new Theme();
+            {
+                var theme = JsonSerializer.Deserialize<Theme>(File.ReadAllText(FilePath)) ?? new Theme();
+                theme.EnsureShortcuts();
+                return theme;
+            }
         }
         catch (Exception ex)
         {

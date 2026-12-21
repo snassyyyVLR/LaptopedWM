@@ -17,9 +17,17 @@ previews, then switch, stack, arrange, annotate, and snap them however you want.
 - **Paint mode.** Draw freely on the canvas.
 - **Live editing.** Edit colors, grid, tile style, glow, animations, background, wallpaper, etc.
 - **Drag to tile (beta).** Drop one window's tile onto another to snap real windows side-by-side.
-- **Laptop / Precision Touchpad support.** Gesture takeover, wheel pan/zoom, pinch zoom, momentum.
+- **Laptop / Precision Touchpad support.** Gesture takeover, wheel pan/zoom, pinch zoom, momentum, and per-gesture toggles.
+- **Configurable shortcuts.** Rebind every in-canvas shortcut (overview, home, zoom, bookmarks, screenshot, etc.) in Settings → Hotkeys.
 - **driftwm-inspired view navigation.** Home/overview toggles, bookmark bar + bookmarks 1–4,
   directional focus, and trackpad pinch/swipe gestures.
+- **Adaptive preview quality.** Optionally downscale live previews once more than a configurable
+  number of apps are open (Settings → Customize → Performance).
+- **Other virtual desktops on the canvas.** Windows on other virtual desktops appear in labelled
+  groups to the right of the current canvas; select one and press Enter to switch desktop and
+  activate it.
+- **Built-in auto-update.** Checks GitHub Releases, downloads `LaptopedWM.exe`, verifies the
+  release SHA-256 checksum, and relaunches into the new version.
 - **Bookmark bar.** Saved views appear as clickable `★ 1`–`★ 4` chips at the top of the overlay;
   `+ Bookmark` saves the current view. Right-click anywhere on the canvas or a tile and choose
   **Bookmark this view** to add one without remembering a shortcut.
@@ -82,7 +90,7 @@ Settings → Customize → Trackpad.
   **Bookmark view** card at the end opens the save menu for slots 1–4.
 - **Right-click a tile or empty canvas → Bookmark this view** → choose slot 1–4.
 - **Keyboard:** `Shift+1`–`Shift+4` saves the current view; `1`–`4` jumps to that bookmark
-  (the current zoom is kept). A bookmark also focuses the tile that was selected when it was
+  (the current zoom is kept; all in-canvas shortcuts are rebindable in Settings → Hotkeys). A bookmark also focuses the tile that was selected when it was
   saved (or the nearest tile if that app is gone), so you can step through `1` `2` `3` `4` and
   press `Enter` to open the selected app right away. If the bookmarked app is on another virtual
   desktop, jumping to the bookmark selects it as a pending cross-desktop target and `Enter`
@@ -92,7 +100,21 @@ Settings → Customize → Trackpad.
   `Home`/`H` toggles home, `W` toggles overview.
 - Bookmarks and their focused tile are stored in `%APPDATA%\LaptopedWM\viewstate.json`.
 
+### Other virtual desktops
+
+Windows on other virtual desktops are enumerated through `IVirtualDesktopManager` and shown as
+compact preview tiles in labelled `Desktop N` groups to the right of the current canvas. Select
+a tile (arrow keys or click) and press `Enter` — LaptopedWM switches to that desktop, waits for
+the window to become current, and activates it. Windows on a non-current desktop are cloaked by
+DWM, so Windows Graphics Capture cannot stream them live; the tiles use the last saved snapshot,
+then the app icon and title when no snapshot exists. Move a window to the current desktop once
+and it will have a fresh snapshot the next time you leave it behind.
+
 ### In-overlay keyboard shortcuts
+
+All of these defaults can be changed in **Settings (the arrow tab in the overlay) → Hotkeys**.
+The legacy alternate keys (`Home`, `M`, `Z`, numpad `+`/`-`/`0`/digits) keep working only while
+the primary binding is still at its default.
 
 | Key | Action |
 | --- | --- |
@@ -122,6 +144,15 @@ Settings → Customize → Trackpad.
 - Mouse wheel zooms (instead of panning)
 - Trackpad pan speed (50–200%)
 - Trackpad zoom speed (50–200%)
+- Per-gesture toggles: 3-finger swipe switcher/overview, 4-finger swipe focus/overview, 4-finger
+  pinch overview/home, 4-finger tap overview, 3-finger tap center, and 3-finger pinch zoom.
+  Turning a gesture off stops LaptopedWM from handling it; pair it with turning off **Take over
+  Windows 3-finger swipes** if you want Windows' own gesture back.
+
+**Settings → Customize → Performance**:
+- Downscale previews when many apps are open (on by default)
+- Downscale above N apps (2–30, default 8)
+- Preview scale (25–100%, default 50%)
 
 **Settings → Customize → System** also has **Create desktop shortcut**, which creates (or
 refreshes) `LaptopedWM.lnk` on your Desktop.
@@ -133,6 +164,12 @@ refreshes) `LaptopedWM.lnk` on your Desktop.
   tray/input hooks stay resident.
 - While open, redraw is capped at ~60 fps even on 120/144 Hz displays, and idle live-window
   captures refresh at 30 fps instead of 60 fps.
+- When preview downscaling is enabled, captures above the app-count threshold render into
+  smaller GPU textures (the latest full-resolution capture frame is still used for black-frame
+  detection), reducing preview memory and bandwidth at the cost of some sharpness.
+- The in-app updater only installs a release whose `SHA256SUMS.txt` entry matches the downloaded
+  `LaptopedWM.exe`; if the checksum file is missing or does not match, it aborts and offers the
+  release page instead.
 - Switching to a bookmarked app on another desktop reads the Windows desktop order and moves in
   the shortest direction (`Win+Ctrl+Left/Right`), polling every 20 ms instead of walking only
   right and sleeping on fixed timeouts.
@@ -159,6 +196,37 @@ dotnet test Tests\LaptopedWM.Tests.csproj -c Release
 
 The application needs to run as an administrator because it hooks global input.
 
+### Building a release
+
+`scripts\release.ps1` publishes the self-contained single-file exe, copies the auto-updater asset
+`dist\LaptopedWM.exe`, creates the win-x64 zip, builds the Inno Setup installer when ISCC is
+installed, optionally Authenticode-signs both PE files, and writes `dist\SHA256SUMS.txt`:
+
+```powershell
+.\scripts\release.ps1 -Version 1.6.0
+```
+
+To sign the exe and installer, point the script at a real OV/EV code-signing certificate (the
+password is read only from the environment, never printed):
+
+```powershell
+$env:SIGN_PFX_PATH = 'C:\certs\laptoped-codesign.pfx'
+$env:SIGN_PFX_PASSWORD = '<from your secret store>'
+.\scripts\release.ps1 -Version 1.6.0 -RequireSignature
+```
+
+Alternatively set `SIGN_CERT_THUMBPRINT` for a certificate already installed in the Windows
+certificate store. **A self-signed certificate does not stop SmartScreen warnings**; removing
+them requires a trusted OV/EV code-signing certificate or Azure Trusted Signing, plus reputation
+built over time. Without a certificate the script still builds and hashes the artifacts but
+prints a prominent unsigned warning.
+
+Release assets for the in-app updater are `LaptopedWM.exe` and `SHA256SUMS.txt` (the updater
+requires a matching checksum line for the exe). The zip and installer are for manual downloads.
+The running app's auto-updater checks the latest GitHub release on startup and offers to install
+a newer version; the downloaded exe verifies its SHA-256 before replacing the current exe via a
+short-lived helper process and restarting.
+
 ## Technical details
 
 C#, .NET 9, WinForms host. Vortice.Windows for DirectX 11 + DXGI + Direct2D.
@@ -173,6 +241,11 @@ Laptop input adds:
   gesture controller, wheel pan/zoom, momentum, home/overview, bookmarks, and bookmark bar.
 - `Native/SystemTouchpadSettings.cs` — temporarily disables Windows' 3-finger slides (with backup,
   restore, and live Windows 11 25H2 shell-cache notification).
+- `Core/UpdateChecker.cs` + `Core/UpdateInstaller.cs` — GitHub release feed, verified download,
+  helper-based self-replace, and restart.
+- `Core/ShortcutResolver.cs` + `Core/Theme.cs` — configurable shortcut bindings and gesture toggles.
+- `Core/DesktopShelf.cs` + `WindowScanner.ScanOtherDesktops` — cross-desktop preview groups and
+  layout; `Renderer.DrawDesktopLabels` draws the group headings.
 - `Core/ViewStateStore.cs` — persisted bookmark positions in `%APPDATA%\LaptopedWM\viewstate.json`.
 - `Core/LegacyDataMigration.cs` — one-time copy of an existing PrinceWM `%APPDATA%` folder.
 

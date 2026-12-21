@@ -449,6 +449,7 @@ internal sealed class Renderer : IDisposable
         _d2d.Transform = Matrix3x2.Identity;
         if (workspaces != null && workspaces.Count > 0)
             DrawWorkspaceLabels(camera, workspaces, items, ghosts, (1f - commitFade) * globalOpacity);
+        DrawDesktopLabels(camera, items, (1f - commitFade) * globalOpacity);
         DrawTileChrome(camera, items, hoverIndex, hoverClose, (1f - commitFade) * globalOpacity);
         if (pins != null && pins.Count > 0)
             DrawPinChrome(camera, pins, hoverPinIndex, hoverPinClose, (1f - commitFade) * globalOpacity);
@@ -1130,7 +1131,8 @@ internal sealed class Renderer : IDisposable
     {
         if (opacity <= 0.01f) return;
         var center = new Dictionary<string, Vector2>(StringComparer.Ordinal);
-        foreach (var it in items) center[it.AppKey] = it.WorldCenter;
+        foreach (var it in items)
+            if (!it.IsOtherDesktop) center[it.AppKey] = it.WorldCenter;
         if (ghosts != null) foreach (var g in ghosts) center[g.AppKey] = g.Center;
         float w = 3.5f / MathF.Max(zoom, 0.01f);
         foreach (var ws in workspaces)
@@ -1178,7 +1180,8 @@ internal sealed class Renderer : IDisposable
         _wsLabelRects.Clear();
         if (opacity <= 0.01f) return;
         var map = new Dictionary<string, (float cx, float top)>(StringComparer.Ordinal);
-        foreach (var it in items) map[it.AppKey] = (it.WorldCenter.X, it.WorldPos.Y);
+        foreach (var it in items)
+            if (!it.IsOtherDesktop) map[it.AppKey] = (it.WorldCenter.X, it.WorldPos.Y);
         if (ghosts != null) foreach (var g in ghosts) map[g.AppKey] = (g.Center.X, g.Pos.Y);
 
         foreach (var ws in workspaces)
@@ -1208,6 +1211,39 @@ internal sealed class Renderer : IDisposable
             float lum = (0.299f * rr8 + 0.587f * gg + 0.114f * bb) / 255f;
             SetDyn(lum > 0.62f ? Theme.Rgb(18, 20, 24) : Theme.Rgb(240, 243, 248), opacity);
             _d2d.DrawText(ws.Name, _titleFormat, pill, _dyn, DrawTextOptions.None);
+        }
+    }
+
+    private void DrawDesktopLabels(Camera cam, IReadOnlyList<WindowItem> items, float opacity)
+    {
+        if (opacity <= 0.01f) return;
+        var groups = new Dictionary<string, (string label, float minX, float minY)>(StringComparer.Ordinal);
+        foreach (var it in items)
+        {
+            if (string.IsNullOrEmpty(it.DesktopLabel)) continue;
+            string key = it.DesktopId?.ToString("N") ?? it.DesktopLabel!;
+            if (groups.TryGetValue(key, out var g))
+                groups[key] = (g.label, MathF.Min(g.minX, it.WorldPos.X), MathF.Min(g.minY, it.WorldPos.Y));
+            else
+                groups[key] = (it.DesktopLabel!, it.WorldPos.X, it.WorldPos.Y);
+        }
+
+        foreach (var g in groups.Values)
+        {
+            Vector2 sp = cam.WorldToScreen(new Vector2(g.minX, g.minY));
+            using var layout = _dwrite.CreateTextLayout(g.label, _titleFormat, 4000f, 200f);
+            var mt = layout.Metrics;
+            float padX = 12f, padY = 5f;
+            float w = mt.Width + padX * 2f, h = mt.Height + padY * 2f;
+            var pill = new Rect(sp.X, sp.Y - h - 12f, w, h);
+            var rr = new RoundedRectangle { Rect = pill, RadiusX = h * 0.5f, RadiusY = h * 0.5f };
+            SetDyn(Theme.Rgb(18, 20, 26), 0.92f * opacity);
+            _d2d.FillRoundedRectangle(rr, _dyn);
+            SetDyn(Theme.Rgb(160, 170, 190), 0.9f * opacity);
+            _d2d.DrawRoundedRectangle(rr, _dyn, 1.4f);
+            _text.Opacity = opacity;
+            _d2d.DrawText(g.label, _titleFormat, pill, _text, DrawTextOptions.None);
+            _text.Opacity = 1f;
         }
     }
 
@@ -1298,6 +1334,22 @@ internal sealed class Renderer : IDisposable
         if (useLive && contentFade > 0.003f)
             DrawTileBitmap(content!, rect, rounded, opacity * contentFade);
 
+        // Cloaked windows on other virtual desktops cannot be captured live. When no saved
+        // snapshot exists for them, show a large centered app icon instead of an empty tile.
+        if (snap == null && !useLive && it.IsOtherDesktop)
+        {
+            ID2D1Bitmap? icon = IconProvider?.Invoke(it);
+            if (icon != null)
+            {
+                float target = MathF.Min(88f, MathF.Min(rect.Width, rect.Height) * 0.34f);
+                var irect = new Rect(rect.X + (rect.Width - target) * 0.5f,
+                    rect.Y + (rect.Height - target) * 0.5f, target, target);
+                var isize = icon.Size;
+                ((ID2D1RenderTarget)_d2d).DrawBitmap(icon, irect, opacity * 0.92f,
+                    BitmapInterpolationMode.Linear, new Rect(0f, 0f, isize.Width, isize.Height));
+            }
+        }
+
         if (tintRgb >= 0 && tintAlpha > 0.001f)
         {
             SetDyn(tintRgb, tintAlpha * opacity);
@@ -1361,9 +1413,8 @@ internal sealed class Renderer : IDisposable
                     new Rect(0, _safeTop + 22f, _width, 30f), _text, DrawTextOptions.Clip);
 
             if (_theme.ShowHints)
-                _d2d.DrawText("drag / 2-finger scroll pan · pinch or Ctrl+wheel zoom · 4-finger swipe focus · Home · W overview · 1-4 bookmarks · Bookmark view card to save · click/Enter switch · Esc",
-                    _hintFormat, new Rect(0, _height - _safeBottom - 34f, _width, 24f), _textDim, DrawTextOptions.Clip);
-        }
+                _d2d.DrawText("drag / 2-finger scroll pan · pinch or Ctrl+wheel zoom · 4-finger swipe focus · Home / overview & bookmarks in Settings · click/Enter switch · Esc",
+                    _hintFormat, new Rect(0, _height - _safeBottom - 34f, _width, 24f), _textDim, DrawTextOptions.Clip);        }
 
         _text.Opacity = 1f;
         _textDim.Opacity = 1f;

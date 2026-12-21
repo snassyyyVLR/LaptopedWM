@@ -13,6 +13,7 @@ internal sealed class SettingsForm : Form, IMessageFilter
     private readonly AltTabHook _hook;
     private int _tab;
     private Action<int, int>? _capApply;
+    private Func<int, int, string?>? _capValidate;
     private bool _capRequireMod;
     private Label? _capBox;
     private string? _shortcutNote;
@@ -81,12 +82,23 @@ internal sealed class SettingsForm : Form, IMessageFilter
             BeginInvoke(() =>
             {
                 var apply = _capApply;
+                var validate = _capValidate;
                 _capApply = null;
+                _capValidate = null;
                 if (apply == null) return;
                 if (_capRequireMod && mods == 0)
                 {
                     if (_capBox != null) _capBox.Text = "Use a modifier";
                     return;
+                }
+                if (validate != null)
+                {
+                    string? error = validate(mods, key);
+                    if (error != null)
+                    {
+                        if (_capBox != null) _capBox.Text = error;
+                        return;
+                    }
                 }
                 apply(mods, key);
                 Emit();
@@ -120,6 +132,8 @@ internal sealed class SettingsForm : Form, IMessageFilter
     private void Build()
     {
         _hook.Capturing = false;
+        _capApply = null;
+        _capValidate = null;
         Controls.Clear();
 
         Controls.Add(new Panel { Left = 0, Top = 0, Width = 3, Height = ClientSize.Height, BackColor = ModernUI.Accent });
@@ -220,6 +234,28 @@ internal sealed class SettingsForm : Form, IMessageFilter
         Toggle("Wheel zooms (not pan)", () => _theme.WheelZooms, v => _theme.WheelZooms = v, ref y);
         Slider("Trackpad pan speed", 50, 200, () => _theme.TrackpadPanSpeed, v => _theme.TrackpadPanSpeed = v, ref y);
         Slider("Trackpad zoom speed", 50, 200, () => _theme.TrackpadZoomSpeed, v => _theme.TrackpadZoomSpeed = v, ref y);
+        Toggle("3-finger swipe: overview", () => _theme.GestureThreeFingerSwipes, v => _theme.GestureThreeFingerSwipes = v, ref y);
+        Toggle("4-finger swipe: overview/home", () => _theme.GestureFourFingerSwipes, v => _theme.GestureFourFingerSwipes = v, ref y);
+        Toggle("4-finger pinch: overview/home", () => _theme.GestureFourFingerPinch, v => _theme.GestureFourFingerPinch = v, ref y);
+        Toggle("4-finger tap: overview", () => _theme.GestureFourFingerTap, v => _theme.GestureFourFingerTap = v, ref y);
+        Toggle("3-finger tap: center window", () => _theme.GestureThreeFingerTap, v => _theme.GestureThreeFingerTap = v, ref y);
+        Toggle("3-finger pinch: zoom", () => _theme.GestureThreeFingerPinch, v => _theme.GestureThreeFingerPinch = v, ref y);
+
+        Section("Performance", ref y);
+        Toggle("Downscale previews (many apps)", () => _theme.DownscalePreviews, v => _theme.DownscalePreviews = v, ref y);
+        Slider("Downscale above N apps", 2, 30, () => _theme.PreviewDownscaleThreshold, v => _theme.PreviewDownscaleThreshold = v, ref y);
+        Slider("Preview scale (%)", 25, 100, () => _theme.PreviewDownscalePercent, v => _theme.PreviewDownscalePercent = v, ref y);
+        _content.Controls.Add(new Label
+        {
+            Text = "Previews are captured at a lower resolution while more than N apps are open.",
+            Left = 22,
+            Top = y - 6,
+            Width = Cw,
+            Height = 30,
+            ForeColor = ModernUI.SubText,
+            Font = new Font("Segoe UI", 8f),
+        });
+        y += 30;
 
         Section("Layout", ref y);
         Toggle("Drag-to-tile windows", () => _theme.DragToTile, v => _theme.DragToTile = v, ref y, beta: true);
@@ -279,6 +315,21 @@ internal sealed class SettingsForm : Form, IMessageFilter
         KeybindRow("Move left", () => (0, _theme.MoveLeftKey), (_, k) => _theme.MoveLeftKey = k, () => _theme.MoveLeftKey = d.MoveLeftKey, false, ref y);
         KeybindRow("Move right", () => (0, _theme.MoveRightKey), (_, k) => _theme.MoveRightKey = k, () => _theme.MoveRightKey = d.MoveRightKey, false, ref y);
 
+        Section("Canvas actions", ref y);
+        ShortcutRow("Toggle overview", "overview", ref y);
+        ShortcutRow("Toggle home", "home", ref y);
+        ShortcutRow("Focus-fill window", "focus_fill", ref y);
+        ShortcutRow("Center window", "center", ref y);
+        ShortcutRow("Zoom in", "zoom_in", ref y);
+        ShortcutRow("Zoom out", "zoom_out", ref y);
+        ShortcutRow("Reset zoom", "zoom_reset", ref y);
+        ShortcutRow("Rearrange tiles", "rearrange", ref y);
+        ShortcutRow("Save screenshot", "screenshot", ref y);
+
+        Section("Bookmarks", ref y);
+        for (int i = 1; i <= 4; i++) ShortcutRow($"Jump to bookmark {i}", $"bookmark_jump_{i}", ref y);
+        for (int i = 1; i <= 4; i++) ShortcutRow($"Save bookmark {i}", $"bookmark_save_{i}", ref y);
+
         y += 8;
         Button("Reset all keybinds", ModernUI.SubText, ResetKeybinds, ref y);
         y += 16;
@@ -291,21 +342,54 @@ internal sealed class SettingsForm : Form, IMessageFilter
         _theme.CommitKey = d.CommitKey; _theme.CancelKey = d.CancelKey;
         _theme.MoveUpKey = d.MoveUpKey; _theme.MoveDownKey = d.MoveDownKey;
         _theme.MoveLeftKey = d.MoveLeftKey; _theme.MoveRightKey = d.MoveRightKey;
+        _theme.ResetShortcuts();
         Emit();
         Build();
     }
 
+    private void ShortcutRow(string label, string id, ref int y)
+    {
+        var defaults = Theme.DefaultShortcuts();
+        KeybindRow(label,
+            () => { var c = _theme.GetShortcut(id); return (c.Mods, c.Key); },
+            (m, k) => _theme.SetShortcut(id, m, k),
+            () => { var def = defaults[id]; _theme.SetShortcut(id, def.Mods, def.Key); },
+            false, ref y, ValidateShortcut);
+    }
+
+    private string? ValidateShortcut(int mods, int key)
+    {
+        if ((mods & AltTabHook.ModWin) != 0) return "Win is reserved";
+
+        if (mods == 0)
+        {
+            if (key == _theme.CommitKey || key == _theme.CancelKey ||
+                key == _theme.MoveUpKey || key == _theme.MoveDownKey ||
+                key == _theme.MoveLeftKey || key == _theme.MoveRightKey ||
+                key == (int)Keys.Enter || key == (int)Keys.Escape ||
+                key == (int)Keys.Up || key == (int)Keys.Down ||
+                key == (int)Keys.Left || key == (int)Keys.Right ||
+                key == (int)Keys.Tab)
+                return "Reserved key";
+        }
+
+        if (key == _theme.SummonKey && (mods & _theme.SummonMods) == _theme.SummonMods)
+            return "Used by Open canvas";
+
+        return null;
+    }
+
     private void KeybindRow(string label, Func<(int mods, int key)> get, Action<int, int> apply,
-        Action reset, bool requireMod, ref int y)
+        Action reset, bool requireMod, ref int y, Func<int, int, string?>? validate = null)
     {
         var cur = get();
         _content.Controls.Add(new Label { Text = label, Left = 22, Top = y + 7, AutoSize = true, ForeColor = ModernUI.Text });
 
         var box = new Label
         {
-            Left = Cw - 150 - 30,
+            Left = Cw - 26 - 8 - 120,
             Top = y,
-            Width = 150,
+            Width = 120,
             Height = 30,
             Text = DescribeHotkey(cur.mods, cur.key),
             ForeColor = ModernUI.Text,
@@ -318,6 +402,7 @@ internal sealed class SettingsForm : Form, IMessageFilter
         {
             box.Text = "Press keys…";
             _capApply = apply;
+            _capValidate = validate;
             _capRequireMod = requireMod;
             _capBox = box;
             _hook.Capturing = true;
@@ -366,6 +451,16 @@ internal sealed class SettingsForm : Form, IMessageFilter
         _theme.TrackpadMomentum = d.TrackpadMomentum;
         _theme.WheelZooms = d.WheelZooms;
         _theme.TakeOverSystemTouchpadGestures = d.TakeOverSystemTouchpadGestures;
+        _theme.GestureThreeFingerSwipes = d.GestureThreeFingerSwipes;
+        _theme.GestureFourFingerSwipes = d.GestureFourFingerSwipes;
+        _theme.GestureFourFingerPinch = d.GestureFourFingerPinch;
+        _theme.GestureFourFingerTap = d.GestureFourFingerTap;
+        _theme.GestureThreeFingerTap = d.GestureThreeFingerTap;
+        _theme.GestureThreeFingerPinch = d.GestureThreeFingerPinch;
+        _theme.DownscalePreviews = d.DownscalePreviews;
+        _theme.PreviewDownscaleThreshold = d.PreviewDownscaleThreshold;
+        _theme.PreviewDownscalePercent = d.PreviewDownscalePercent;
+        _theme.ResetShortcuts();
         Emit();
         Build();
     }

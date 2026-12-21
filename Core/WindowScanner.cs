@@ -159,6 +159,98 @@ internal static class WindowScanner
     /// (they are cloaked, which the normal canvas scan filters out). Matches by exact title,
     /// executable path and app key; returns zero when nothing fits.
     /// </summary>
+    /// <summary>
+    /// Enumerates windows that live on other virtual desktops. Those windows are visible to
+    /// EnumWindows but cloaked by DWM, so the normal Scan skips them. They are returned with
+    /// DesktopId/Label/Index filled in and are previewed from saved snapshots/icons (Windows
+    /// Graphics Capture cannot capture a cloaked window).
+    /// </summary>
+    public static List<WindowItem> ScanOtherDesktops(IntPtr selfHwnd)
+    {
+        var results = new List<WindowItem>();
+        (List<Guid> order, Guid? current) = VirtualDesktop.ReadDesktopOrder();
+        if (order.Count <= 1 && !current.HasValue) return results;
+
+        IntPtr shell = GetShellWindow();
+        EnumWindows((hWnd, _) =>
+        {
+            if (hWnd == selfHwnd || hWnd == shell) return true;
+            if (!IsWindowVisible(hWnd)) return true;
+            int len = GetWindowTextLength(hWnd);
+            if (len == 0) return true;
+
+            long exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE).ToInt64();
+            bool toolWindow = (exStyle & WS_EX_TOOLWINDOW) != 0;
+            bool appWindow = (exStyle & WS_EX_APPWINDOW) != 0;
+            if (toolWindow && !appWindow) return true;
+            if (!appWindow)
+            {
+                IntPtr root = GetAncestor(hWnd, GA_ROOTOWNER);
+                if (LastVisibleActivePopup(root) != hWnd) return true;
+            }
+
+            bool? onCurrent = VirtualDesktop.IsWindowOnCurrentDesktop(hWnd);
+            if (onCurrent == true) return true;
+            Guid? desktop = VirtualDesktop.GetWindowDesktopId(hWnd);
+            if (!desktop.HasValue || (current.HasValue && desktop.Value == current.Value)) return true;
+            if (onCurrent == null && !IsCloaked(hWnd)) return true;
+
+            string cls = GetClass(hWnd);
+            if (ClassBlocklist.Contains(cls)) return true;
+            string title = GetTitle(hWnd, len);
+            if (string.IsNullOrWhiteSpace(title)) return true;
+
+            bool minimized = IsIconic(hWnd);
+            int x, y, w, h;
+            if (minimized)
+            {
+                var wp = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
+                if (GetWindowPlacement(hWnd, ref wp))
+                {
+                    RECT nr = wp.rcNormalPosition;
+                    x = nr.Left; y = nr.Top; w = nr.Width; h = nr.Height;
+                }
+                else { x = 0; y = 0; w = 960; h = 600; }
+            }
+            else
+            {
+                RECT r;
+                if (GetExtendedFrameBounds(hWnd, out RECT efb) && efb.Width > 0 && efb.Height > 0)
+                    r = efb;
+                else if (!GetWindowRect(hWnd, out r)) return true;
+                x = r.Left; y = r.Top; w = r.Width; h = r.Height;
+            }
+            if (w <= 0 || h <= 0) { w = 960; h = 600; }
+
+            int index = order.IndexOf(desktop.Value);
+            string appKey = $"{ProcessNameOf(hWnd)}|{cls}";
+            results.Add(new WindowItem
+            {
+                Hwnd = hWnd,
+                Title = title,
+                AppKey = appKey,
+                Key = $"{appKey}|{title}",
+                WorldPos = new Vector2(x, y),
+                WorldSize = new Vector2(w, h),
+                IsMinimized = minimized,
+                IsOtherDesktop = true,
+                DesktopId = desktop,
+                DesktopIndex = index,
+                DesktopLabel = index >= 0 ? $"Desktop {index + 1}" : "Other desktop",
+            });
+            return true;
+        }, IntPtr.Zero);
+
+        results.Sort((a, b) =>
+        {
+            int ia = a.DesktopIndex < 0 ? int.MaxValue : a.DesktopIndex;
+            int ib = b.DesktopIndex < 0 ? int.MaxValue : b.DesktopIndex;
+            int c = ia.CompareTo(ib);
+            return c != 0 ? c : string.CompareOrdinal(a.Title, b.Title);
+        });
+        return results;
+    }
+
     public static IntPtr FindWindowForBookmark(string? exePath, string? appKey, string? title)
     {
         IntPtr best = IntPtr.Zero;

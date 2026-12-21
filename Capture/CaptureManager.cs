@@ -18,6 +18,7 @@ internal sealed class CaptureManager : IDisposable
     private readonly IconCache _iconCache;
 
     public ID2D1Bitmap? GetIcon(WindowItem it) => _iconCache.Get(it);
+    public float PreviewScale { get; private set; } = 1f;
     private WindowCapture? _wallpaper;
     private IntPtr _wallpaperHwnd;
     private ID2D1Bitmap? _staticWallpaper;
@@ -28,6 +29,22 @@ internal sealed class CaptureManager : IDisposable
     public static bool IsSupported
     {
         get { try { return GraphicsCaptureSession.IsSupported(); } catch { return false; } }
+    }
+
+    /// <summary>Sets the preview downscale factor ([0.25, 1.0]) for all window captures.
+    /// Wallpaper captures always stay at full resolution.</summary>
+    public void SetPreviewScale(float scale)
+    {
+        PreviewScale = WindowCapture.ClampPreviewScale(scale);
+        foreach (var cap in _caps.Values)
+            cap.SetPreviewScale(PreviewScale);
+    }
+
+    private WindowCapture CreateCapture(IntPtr hwnd)
+    {
+        var cap = new WindowCapture(hwnd, _d3d, _ctx, _d2d, _rtDevice);
+        cap.SetPreviewScale(PreviewScale);
+        return cap;
     }
 
     public CaptureManager(ID3D11Device d3d, ID3D11DeviceContext ctx, ID2D1DeviceContext d2d)
@@ -57,7 +74,7 @@ internal sealed class CaptureManager : IDisposable
             }
             try
             {
-                _caps[it.Hwnd] = new WindowCapture(it.Hwnd, _d3d, _ctx, _d2d, _rtDevice);
+                _caps[it.Hwnd] = CreateCapture(it.Hwnd);
             }
             catch (Exception ex)
             {
@@ -159,7 +176,7 @@ internal sealed class CaptureManager : IDisposable
         _healAttempts[hwnd] = _healAttempts.GetValueOrDefault(hwnd) + 1;
         try
         {
-            _caps[hwnd] = new WindowCapture(hwnd, _d3d, _ctx, _d2d, _rtDevice);
+            _caps[hwnd] = CreateCapture(hwnd);
         }
         catch (Exception ex) { Core.Log.Ex("Rebuild capture", ex); }
     }
