@@ -576,6 +576,7 @@ internal sealed partial class OverlayForm
             Guid? currentDesktop = VirtualDesktop.ReadDesktopOrder().current;
             bool targetOtherDesktop = savedDesktop.HasValue && currentDesktop.HasValue &&
                                       savedDesktop.Value != currentDesktop.Value;
+            _viewState.FocusShelf.TryGetValue(key, out bool focusWasShelf);
 
             int idx = BookmarkResolver.FindItem(_items, savedDesktop, appKey, title);
             if (idx >= 0)
@@ -583,12 +584,15 @@ internal sealed partial class OverlayForm
                 WindowItem target = _items[idx];
                 _bookmarkTargetHwnd = IntPtr.Zero;
                 _selected = idx;
-                if (target.IsOtherDesktop || targetOtherDesktop)
+                // Trust the found tile's own IsOtherDesktop flag. Comparing savedDesktop with
+                // the registry's "current" desktop is racy right after a desktop switch and
+                // used to send same-desktop bookmarks to the tile center instead of the saved view.
+                if (target.IsOtherDesktop)
                 {
                     _camera.TweenTo(target.WorldCenter, _camera.TargetZoom, 0.34f, easeOut: true);
                     TouchpadDebug.Write($"JumpBookmark({n}): other-desktop shelf preview idx={idx} ({target.DesktopLabel})");
                 }
-                else if (hasPos)
+                else if (hasPos && !focusWasShelf)
                 {
                     _camera.TweenTo(pos, _camera.TargetZoom, 0.34f, easeOut: true);
                     TouchpadDebug.Write($"JumpBookmark({n}) -> ({pos.X:0.#},{pos.Y:0.#}) selected={_selected}");
@@ -781,6 +785,7 @@ internal sealed partial class OverlayForm
         changed |= _viewState.FocusExe.Remove(key);
         changed |= _viewState.FocusTitle.Remove(key);
         changed |= _viewState.FocusDesktop.Remove(key);
+        changed |= _viewState.FocusShelf.Remove(key);
         if (changed)
         {
             ViewStateStore.Save(_viewState);
@@ -795,6 +800,7 @@ internal sealed partial class OverlayForm
         _viewState.FocusExe.Clear();
         _viewState.FocusTitle.Clear();
         _viewState.FocusDesktop.Clear();
+        _viewState.FocusShelf.Clear();
         ViewStateStore.Save(_viewState);
         RefreshBookmarkCards();
     }
@@ -816,6 +822,7 @@ internal sealed partial class OverlayForm
                 Guid? desktop = target.DesktopId ?? VirtualDesktop.ReadDesktopOrder().current;
                 if (desktop.HasValue) _viewState.FocusDesktop[key] = desktop.Value.ToString("N");
                 else _viewState.FocusDesktop.Remove(key);
+                _viewState.FocusShelf[key] = target.IsOtherDesktop;
             }
             else
             {
@@ -823,6 +830,7 @@ internal sealed partial class OverlayForm
                 _viewState.FocusExe.Remove(key);
                 _viewState.FocusTitle.Remove(key);
                 _viewState.FocusDesktop.Remove(key);
+                _viewState.FocusShelf.Remove(key);
             }
             ViewStateStore.Save(_viewState);
             RefreshBookmarkCards();

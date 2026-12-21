@@ -19,6 +19,7 @@ public class ViewStateStoreTests
             data.FocusExe["1"] = @"C:\Apps\Code.exe";
             data.FocusTitle["1"] = "Project - Code";
             data.FocusDesktop["1"] = "941ef2f2-720c-40fa-951d-e54a13fb69c7";
+            data.FocusShelf["1"] = true;
 
             ViewStateStore.Save(data, file);
             ViewStateData loaded = ViewStateStore.Load(file);
@@ -30,6 +31,7 @@ public class ViewStateStoreTests
             Assert.Equal(@"C:\Apps\Code.exe", loaded.FocusExe["1"]);
             Assert.Equal("Project - Code", loaded.FocusTitle["1"]);
             Assert.Equal("941ef2f2-720c-40fa-951d-e54a13fb69c7", loaded.FocusDesktop["1"]);
+            Assert.True(loaded.FocusShelf["1"]);
             Assert.Contains("\"X\"", File.ReadAllText(file));
         }
         finally
