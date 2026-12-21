@@ -4,25 +4,27 @@ using Microsoft.Win32;
 namespace LaptopedWM.Native;
 
 /// <summary>
-/// Temporarily disables Windows' own three-finger slide gestures while LaptopedWM is running, so
-/// the shell's task switcher / virtual-desktop swipe cannot overlap LaptopedWM's Raw Input
-/// gestures. LaptopedWM's own gesture tracker ignores this registry value while takeover is on.
+/// Temporarily takes over Windows' shell touchpad gestures while LaptopedWM is running:
+///   ThreeFingerSlideEnabled -> 0  (no native 3-finger switcher/desktop overlap)
+///   FourFingerTapEnabled    -> 0  (4-finger tap no longer opens the notification center)
+/// Only those HKCU DWORDs are touched. Their original values (including "was not present") are
+/// backed up in %APPDATA%\LaptopedWM\touchpad-gesture-backup.txt and restored on exit or when
+/// takeover is turned off.
 ///
-/// Only one HKCU DWORD is touched:
-///   HKCU\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad\ThreeFingerSlideEnabled
-/// The original value (including "was not present") is backed up under
-/// %APPDATA%\LaptopedWM and restored when LaptopedWM exits or takeover is turned off.
-///
-/// Windows 11 25H2 caches touchpad gesture settings in Explorer, so a registry write alone only
-/// takes effect after Explorer restarts. On build 26200+ we also notify the undocumented
-/// ImmersiveSettingsCache service (IID_IImmersiveSettingsCache, setting id 0x11) to apply the
-/// change live. That notification is best-effort and fully guarded; if it is unavailable the
-/// registry value still applies on the next Explorer restart/sign-in.
+/// Windows 11 25H2 caches these settings in Explorer, so a registry write alone only takes
+/// effect after Explorer restarts. On build 26200+ we also notify the undocumented
+/// ImmersiveSettingsCache service (IID_IImmersiveSettingsCache, setting ids 0x11 and 0x10) to
+/// apply changes live. The notification is best-effort and guarded; the registry value still
+/// applies on the next Explorer restart/sign-in if it is unavailable.
 /// </summary>
 internal static class SystemTouchpadSettings
 {
     private const string KeyPath = @"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad";
-    private const string ValueName = "ThreeFingerSlideEnabled";
+    private const string ThreeFingerSlide = "ThreeFingerSlideEnabled";
+    private const string FourFingerTap = "FourFingerTapEnabled";
+    private static readonly string[] ManagedValues = { ThreeFingerSlide, FourFingerTap };
+    private const int SettingIdFourFingerTap = 0x10;
+    private const int SettingIdThreeFingerSlide = 0x11;
 
     private static readonly string Dir =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LaptopedWM");
@@ -30,10 +32,6 @@ internal static class SystemTouchpadSettings
 
     public static bool TakeoverActive { get; private set; }
 
-    /// <summary>
-    /// Applies the desired takeover state. Idempotent and failure-tolerant. When disabling
-    /// takeover, restores the value saved before takeover began (if one was saved).
-    /// </summary>
     public static void ApplyTakeover(bool enabled)
     {
         try
@@ -44,10 +42,11 @@ internal static class SystemTouchpadSettings
                 EnsureBackup();
                 using RegistryKey? key = Registry.CurrentUser.OpenSubKey(KeyPath, writable: true);
                 if (key == null) return;
-                key.SetValue(ValueName, 0, RegistryValueKind.DWord);
+                foreach (string value in ManagedValues)
+                    key.SetValue(value, 0, RegistryValueKind.DWord);
                 TakeoverActive = true;
-                Core.Log.Write("Touchpad: disabled Windows 3-finger slides while running (restores on exit)");
-                NotifyShellSettingChanged();
+                Core.Log.Write("Touchpad: disabled Windows 3-finger slides and 4-finger tap while running (restores on exit)");
+                NotifyShellSettingsChanged();
             }
             else
             {
@@ -60,7 +59,6 @@ internal static class SystemTouchpadSettings
         }
     }
 
-    /// <summary>Restores the saved Windows value and removes the backup marker.</summary>
     public static void Restore()
     {
         try
@@ -71,22 +69,27 @@ internal static class SystemTouchpadSettings
                 return;
             }
 
-            string saved = File.ReadAllText(BackupPath).Trim();
-            using RegistryKey? key = Registry.CurrentUser.OpenSubKey(KeyPath, writable: true);
-            if (key != null)
+            Dictionary<string, string> backup = LoadBackup();
+            using (RegistryKey? key = Registry.CurrentUser.OpenSubKey(KeyPath, writable: true))
             {
-                if (saved.Equals("missing", StringComparison.OrdinalIgnoreCase))
-                    key.DeleteValue(ValueName, throwOnMissingValue: false);
-                else if (int.TryParse(saved, out int value))
-                    key.SetValue(ValueName, value, RegistryValueKind.DWord);
-                else
-                    key.DeleteValue(ValueName, throwOnMissingValue: false);
+                if (key != null)
+                {
+                    foreach ((string name, string saved) in backup)
+                    {
+                        if (saved.Equals("missing", StringComparison.OrdinalIgnoreCase))
+                            key.DeleteValue(name, throwOnMissingValue: false);
+                        else if (int.TryParse(saved, out int value))
+                            key.SetValue(name, value, RegistryValueKind.DWord);
+                        else
+                            key.DeleteValue(name, throwOnMissingValue: false);
+                    }
+                }
             }
 
             File.Delete(BackupPath);
             TakeoverActive = false;
-            Core.Log.Write($"Touchpad: restored Windows 3-finger setting ({saved})");
-            NotifyShellSettingChanged();
+            Core.Log.Write($"Touchpad: restored Windows touchpad settings ({string.Join(", ", backup.Select(kv => $"{kv.Key}={kv.Value}"))})");
+            NotifyShellSettingsChanged();
         }
         catch (Exception ex)
         {
@@ -96,52 +99,110 @@ internal static class SystemTouchpadSettings
 
     private static void EnsureBackup()
     {
-        if (File.Exists(BackupPath)) return; // keep the original across crashes/restarts
-
-        string saved = "missing";
-        bool currentIsZero = false;
-        using (RegistryKey? key = Registry.CurrentUser.OpenSubKey(KeyPath, writable: false))
+        Dictionary<string, string> backup = LoadBackup();
+        bool legacySingleValue = false;
+        if (File.Exists(BackupPath))
         {
-            object? current = key?.GetValue(ValueName);
-            if (current is int i) { saved = i.ToString(); currentIsZero = i == 0; }
-            else if (current is long l && l >= int.MinValue && l <= int.MaxValue)
+            string raw = File.ReadAllText(BackupPath).Trim();
+            if (!raw.Contains('=') && raw.Length > 0)
             {
-                int value = (int)l;
-                saved = value.ToString();
-                currentIsZero = value == 0;
+                backup[ThreeFingerSlide] = raw;
+                legacySingleValue = true;
             }
-            else if (current != null) saved = "missing";
         }
 
-        // If the registry is already 0, a previous PrinceWM/dev run may have taken it over and
-        // left the real original value in the old data folder. Prefer that over saving "0".
-        if (currentIsZero)
+        bool changed = legacySingleValue;
+        foreach (string value in ManagedValues)
         {
-            try
+            if (backup.ContainsKey(value)) continue;
+
+            // If a previous PrinceWM/dev run left the old single-value backup, the registry may
+            // already be 0 from that takeover; prefer the old backup over saving "0".
+            if (value == ThreeFingerSlide && ReadRegistryRaw(value) == "0")
             {
-                string legacyBackup = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    "PrinceWM", "touchpad-gesture-backup.txt");
-                if (File.Exists(legacyBackup))
+                try
                 {
-                    string legacyValue = File.ReadAllText(legacyBackup).Trim();
-                    if (legacyValue.Length > 0)
+                    string legacyBackup = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                        "PrinceWM", "touchpad-gesture-backup.txt");
+                    if (File.Exists(legacyBackup))
                     {
-                        Directory.CreateDirectory(Dir);
-                        File.WriteAllText(BackupPath, legacyValue);
-                        File.Delete(legacyBackup);
-                        return;
+                        string legacyValue = File.ReadAllText(legacyBackup).Trim();
+                        if (legacyValue.Length > 0)
+                        {
+                            backup[value] = legacyValue;
+                            File.Delete(legacyBackup);
+                            changed = true;
+                            continue;
+                        }
                     }
                 }
+                catch (Exception ex)
+                {
+                    Core.Log.Ex("SystemTouchpadSettings.EnsureBackup(legacy)", ex);
+                }
             }
-            catch (Exception ex)
-            {
-                Core.Log.Ex("SystemTouchpadSettings.EnsureBackup(legacy)", ex);
-            }
+
+            backup[value] = ReadRegistryRaw(value);
+            changed = true;
         }
 
+        if (changed || !File.Exists(BackupPath)) WriteBackup(backup);
+    }
+
+    private static string ReadRegistryRaw(string valueName)
+    {
+        try
+        {
+            using RegistryKey? key = Registry.CurrentUser.OpenSubKey(KeyPath, writable: false);
+            object? current = key?.GetValue(valueName);
+            return current switch
+            {
+                int i => i.ToString(),
+                long l when l >= int.MinValue && l <= int.MaxValue => ((int)l).ToString(),
+                _ => "missing",
+            };
+        }
+        catch
+        {
+            return "missing";
+        }
+    }
+
+    private static Dictionary<string, string> LoadBackup()
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(BackupPath)) return result;
+        try
+        {
+            string text = File.ReadAllText(BackupPath).Trim();
+            if (text.Length == 0) return result;
+            if (!text.Contains('='))
+            {
+                result[ThreeFingerSlide] = text;
+                return result;
+            }
+            foreach (string line in text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                string name = line[..eq].Trim();
+                string value = line[(eq + 1)..].Trim();
+                if (name.Length > 0 && value.Length > 0) result[name] = value;
+            }
+        }
+        catch (Exception ex)
+        {
+            Core.Log.Ex("SystemTouchpadSettings.LoadBackup", ex);
+        }
+        return result;
+    }
+
+    private static void WriteBackup(Dictionary<string, string> backup)
+    {
         Directory.CreateDirectory(Dir);
-        File.WriteAllText(BackupPath, saved);
+        string text = string.Join(Environment.NewLine, backup.Select(kv => $"{kv.Key}={kv.Value}"));
+        File.WriteAllText(BackupPath, text + Environment.NewLine);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -155,7 +216,6 @@ internal static class SystemTouchpadSettings
     private static readonly Guid IidImmersiveSettingsCache =
         new("4214f6fa-eb36-4e2f-9ca2-23fdc1832df7");
     private const uint ClsctxLocalServer = 0x4;
-    private const int SettingIdThreeFingerSlideEnabled = 0x11;
 
     [ComImport]
     [Guid("6d5140c1-7436-11ce-8034-00aa006009fa")]
@@ -167,7 +227,6 @@ internal static class SystemTouchpadSettings
             [MarshalAs(UnmanagedType.Interface)] out IImmersiveSettingsCache? ppvObject);
     }
 
-    // Method order matters: IUnknown (3 slots), then OnSettingChanged is slot 3 (index 0 here).
     [ComImport]
     [Guid("4214f6fa-eb36-4e2f-9ca2-23fdc1832df7")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -185,10 +244,8 @@ internal static class SystemTouchpadSettings
     [DllImport("ole32.dll")]
     private static extern int CoInitializeEx(IntPtr pvReserved, uint coInit);
 
-    private static void NotifyShellSettingChanged()
+    private static void NotifyShellSettingsChanged()
     {
-        // The cached setting lives in the Windows 11 25H2 shell. Only attempt the undocumented
-        // COM notification there; older builds simply pick the registry value up on restart.
         int build = Environment.OSVersion.Version.Build;
         if (build < 26200) return;
 
@@ -217,8 +274,9 @@ internal static class SystemTouchpadSettings
 
                 try
                 {
-                    hr = cache.OnSettingChanged(SettingIdThreeFingerSlideEnabled);
-                    Core.Log.Write($"Touchpad: notified shell of 3-finger slide change hr=0x{hr:X8}");
+                    int hr3 = cache.OnSettingChanged(SettingIdThreeFingerSlide);
+                    int hr4 = cache.OnSettingChanged(SettingIdFourFingerTap);
+                    Core.Log.Write($"Touchpad: notified shell (3-finger=0x{hr3:X8}, 4-finger-tap=0x{hr4:X8})");
                 }
                 finally
                 {
@@ -232,7 +290,7 @@ internal static class SystemTouchpadSettings
         }
         catch (Exception ex)
         {
-            Core.Log.Ex("SystemTouchpadSettings.NotifyShellSettingChanged", ex);
+            Core.Log.Ex("SystemTouchpadSettings.NotifyShellSettingsChanged", ex);
         }
     }
 }

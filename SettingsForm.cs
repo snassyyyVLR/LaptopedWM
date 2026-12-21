@@ -15,6 +15,7 @@ internal sealed class SettingsForm : Form, IMessageFilter
     private Action<int, int>? _capApply;
     private bool _capRequireMod;
     private Label? _capBox;
+    private string? _shortcutNote;
     public event Action? Changed;
     public event Action? RearrangeRequested;
 
@@ -102,7 +103,8 @@ internal sealed class SettingsForm : Form, IMessageFilter
         if (!ClientRectangle.Contains(PointToClient(Cursor.Position))) return false;
         int delta = (short)((long)m.WParam >> 16);
         int cur = -_content.AutoScrollPosition.Y;
-        _content.AutoScrollPosition = new Point(0, cur - delta);
+        int max = Math.Max(0, _content.AutoScrollMinSize.Height - _content.ClientSize.Height);
+        _content.AutoScrollPosition = new Point(0, Math.Clamp(cur - delta, 0, max));
         return true;
     }
 
@@ -133,12 +135,11 @@ internal sealed class SettingsForm : Form, IMessageFilter
         header.Controls.Add(close);
         Controls.Add(header);
 
-        int vsb = SystemInformation.VerticalScrollBarWidth;
         _content = new Panel
         {
             Left = 0,
             Top = 54,
-            Width = ClientSize.Width + vsb + 2,
+            Width = ClientSize.Width,
             Height = ClientSize.Height - 54,
             AutoScroll = true,
             BackColor = Color.Transparent,
@@ -148,6 +149,10 @@ internal sealed class SettingsForm : Form, IMessageFilter
         int y = 10;
         if (_tab == 0) BuildCustomize(ref y);
         else BuildHotkeys(ref y);
+
+        int maxBottom = y;
+        foreach (Control c in _content.Controls) maxBottom = Math.Max(maxBottom, c.Bottom);
+        _content.AutoScrollMinSize = new Size(0, maxBottom + 18);
     }
 
     private int AddTab(Panel header, string text, int index, int left)
@@ -212,7 +217,7 @@ internal sealed class SettingsForm : Form, IMessageFilter
         Toggle("Enable precision touchpad gestures", () => _theme.TrackpadEnabled, v => _theme.TrackpadEnabled = v, ref y);
         Toggle("Take over Windows 3-finger swipes", () => _theme.TakeOverSystemTouchpadGestures, v => _theme.TakeOverSystemTouchpadGestures = v, ref y);
         Toggle("Momentum after swipe / scroll", () => _theme.TrackpadMomentum, v => _theme.TrackpadMomentum = v, ref y);
-        Toggle("Mouse wheel zooms (instead of panning)", () => _theme.WheelZooms, v => _theme.WheelZooms = v, ref y);
+        Toggle("Wheel zooms (not pan)", () => _theme.WheelZooms, v => _theme.WheelZooms = v, ref y);
         Slider("Trackpad pan speed", 50, 200, () => _theme.TrackpadPanSpeed, v => _theme.TrackpadPanSpeed = v, ref y);
         Slider("Trackpad zoom speed", 50, 200, () => _theme.TrackpadZoomSpeed, v => _theme.TrackpadZoomSpeed = v, ref y);
 
@@ -222,6 +227,25 @@ internal sealed class SettingsForm : Form, IMessageFilter
 
         Section("System", ref y);
         Toggle("Start with Windows", AutoStart.IsEnabled, AutoStart.SetEnabled, ref y);
+
+        Label? shortcutNote = null;
+        Button("Create desktop shortcut", ModernUI.Accent, () =>
+        {
+            _shortcutNote = ShortcutHelper.CreateDesktopShortcut();
+            if (shortcutNote != null) shortcutNote.Text = _shortcutNote;
+        }, ref y);
+        shortcutNote = new Label
+        {
+            Text = _shortcutNote ?? "",
+            Left = 22,
+            Top = y - 4,
+            Width = Cw,
+            Height = 30,
+            ForeColor = ModernUI.SubText,
+            Font = new Font("Segoe UI", 8f),
+        };
+        _content.Controls.Add(shortcutNote);
+        y += 28;
 
         y += 6;
         Button("Reset to defaults", ModernUI.SubText, ResetDefaults, ref y);

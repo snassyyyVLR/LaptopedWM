@@ -51,18 +51,19 @@ previews, then switch, stack, arrange, annotate, and snap them however you want.
 > Precision Touchpads. On unsupported hardware or older Windows, the app still works with wheel
 > panning, Ctrl+wheel zooming, and the keyboard shortcuts below.
 
-### Taking over Windows' 3-finger gestures
+### Taking over Windows' gesture panel
 
-Windows normally runs its own 3-finger "Switch apps" / "Show desktop" gesture in Explorer, which
-would open beside LaptopedWM and overlap. While LaptopedWM runs (and **Take over Windows 3-finger
-swipes** is enabled, the default), it:
+Windows normally runs its own 3-finger "Switch apps" / "Show desktop" gesture in Explorer and
+opens the notification center on a 4-finger tap, which would overlap LaptopedWM. While
+LaptopedWM runs (and **Take over Windows 3-finger swipes** is enabled, the default), it:
 
-- saves your current `HKCU\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad\ThreeFingerSlideEnabled`
-  value under `%APPDATA%\LaptopedWM\touchpad-gesture-backup.txt`;
-- sets that value to `0` (Windows 3-finger slides off);
+- backs up your current `ThreeFingerSlideEnabled` and `FourFingerTapEnabled` values under
+  `%APPDATA%\LaptopedWM\touchpad-gesture-backup.txt`;
+- sets both to `0` while running — disabling Windows' own 3-finger slides **and** the 4-finger
+  tap notification center so they cannot open over LaptopedWM's gestures;
 - notifies the Windows 11 25H2 shell settings cache so the change applies immediately (on older
-  builds the registry value takes effect after Explorer restarts/sign-in);
-- restores your original value and deletes the backup when LaptopedWM exits or the setting is
+  builds the registry values take effect after Explorer restarts/sign-in);
+- restores your original values and deletes the backup when LaptopedWM exits or the setting is
   turned off.
 
 LaptopedWM's Raw Input tracker handles 3-finger swipes for as long as takeover is active, even
@@ -85,8 +86,9 @@ Settings → Customize → Trackpad.
   saved (or the nearest tile if that app is gone), so you can step through `1` `2` `3` `4` and
   press `Enter` to open the selected app right away. If the bookmarked app is on another virtual
   desktop, jumping to the bookmark selects it as a pending cross-desktop target and `Enter`
-  switches to that desktop (by cycling Win+Ctrl+Right and checking
-  `IVirtualDesktopManager.IsWindowOnCurrentVirtualDesktop`) and activates the app.
+  switches to that desktop in the shortest direction (reading Windows' virtual-desktop order and
+  polling `IVirtualDesktopManager.IsWindowOnCurrentVirtualDesktop`, usually well under a second)
+  and activates the app.
   `Home`/`H` toggles home, `W` toggles overview.
 - Bookmarks and their focused tile are stored in `%APPDATA%\LaptopedWM\viewstate.json`.
 
@@ -114,11 +116,28 @@ Settings → Customize → Trackpad.
 **Settings (the arrow tab in the overlay) → Customize → Trackpad**:
 
 - Enable precision touchpad gestures
-- Take over Windows 3-finger swipes (recommended; restores your Windows setting on exit)
+- Take over Windows 3-finger swipes (recommended; also disables the 4-finger tap notification
+  panel and restores your Windows settings on exit)
 - Momentum after swipe / scroll
 - Mouse wheel zooms (instead of panning)
 - Trackpad pan speed (50–200%)
 - Trackpad zoom speed (50–200%)
+
+**Settings → Customize → System** also has **Create desktop shortcut**, which creates (or
+refreshes) `LaptopedWM.lnk` on your Desktop.
+
+### Performance notes
+
+- While the overlay is hidden, every Windows Graphics Capture session/frame pool is released
+  (including on Windows 11), scratch textures and the snapshot cache are freed, and only the
+  tray/input hooks stay resident.
+- While open, redraw is capped at ~60 fps even on 120/144 Hz displays, and idle live-window
+  captures refresh at 30 fps instead of 60 fps.
+- Switching to a bookmarked app on another desktop reads the Windows desktop order and moves in
+  the shortest direction (`Win+Ctrl+Left/Right`), polling every 20 ms instead of walking only
+  right and sleeping on fixed timeouts.
+- Only one LaptopedWM instance can run at a time (a second launch exits quietly), preventing
+  duplicate hooks/controllers from fighting each other.
 
 Set `LAPTOPEDWM_TRACKPAD_DEBUG=1` before launching to write short gesture diagnostics to
 `%APPDATA%\LaptopedWM\LaptopedWM.log`.

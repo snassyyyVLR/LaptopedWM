@@ -122,6 +122,16 @@ internal sealed class WindowCapture : IDisposable
         try { _pool?.Dispose(); } catch { }
         _session = null;
         _pool = null;
+
+        // Keep the last good frame bitmap for an instant reopen, but release the scratch
+        // textures/frame pool while hidden so background VRAM/CPU stays low.
+        _pending?.Dispose();
+        _pending = null;
+        _probe?.Dispose();
+        _probe = null;
+        _hasPending = false;
+        _probePending = false;
+        _pendingBlack = false;
     }
 
     public void Resume()
@@ -251,17 +261,6 @@ internal sealed class WindowCapture : IDisposable
 
     private void EnsureTextures(int width, int height, Format format)
     {
-        if (_pending != null &&
-            _pending.Description.Width == (uint)width &&
-            _pending.Description.Height == (uint)height)
-            return;
-
-        _goodBitmap?.Dispose(); _goodBitmap = null;
-        _pending?.Dispose(); _pending = null;
-        _good?.Dispose(); _good = null;
-        _probe?.Dispose(); _probe = null;
-        _hasPending = _hasGood = _probePending = _pendingBlack = false;
-
         var desc = new Texture2DDescription
         {
             Width = (uint)width,
@@ -275,28 +274,53 @@ internal sealed class WindowCapture : IDisposable
             CPUAccessFlags = CpuAccessFlags.None,
             MiscFlags = ResourceOptionFlags.None,
         };
-        _pending = _d3d.CreateTexture2D(desc);
-        _good = _d3d.CreateTexture2D(desc);
 
-        using var surface = _good.QueryInterface<IDXGISurface>();
-        var props = new BitmapProperties1(
-            new PixelFormat(Format.B8G8R8A8_UNorm, AlphaMode.Ignore), 96f, 96f, BitmapOptions.None);
-        _goodBitmap = _d2d.CreateBitmapFromDxgiSurface(surface, props);
-
-        var probeDesc = new Texture2DDescription
+        bool goodMatches = _good != null &&
+                           _good.Description.Width == (uint)width &&
+                           _good.Description.Height == (uint)height &&
+                           _good.Description.Format == format;
+        if (!goodMatches)
         {
-            Width = 8,
-            Height = 8,
-            MipLevels = 1,
-            ArraySize = 1,
-            Format = format,
-            SampleDescription = new SampleDescription(1, 0),
-            Usage = ResourceUsage.Staging,
-            BindFlags = BindFlags.None,
-            CPUAccessFlags = CpuAccessFlags.Read,
-            MiscFlags = ResourceOptionFlags.None,
-        };
-        _probe = _d3d.CreateTexture2D(probeDesc);
+            _goodBitmap?.Dispose(); _goodBitmap = null;
+            _good?.Dispose(); _good = null;
+            _hasGood = false;
+            _hasPending = _probePending = _pendingBlack = false;
+
+            _good = _d3d.CreateTexture2D(desc);
+            using var surface = _good.QueryInterface<IDXGISurface>();
+            var props = new BitmapProperties1(
+                new PixelFormat(Format.B8G8R8A8_UNorm, AlphaMode.Ignore), 96f, 96f, BitmapOptions.None);
+            _goodBitmap = _d2d.CreateBitmapFromDxgiSurface(surface, props);
+        }
+
+        if (_pending == null ||
+            _pending.Description.Width != (uint)width ||
+            _pending.Description.Height != (uint)height ||
+            _pending.Description.Format != format)
+        {
+            _pending?.Dispose();
+            _pending = _d3d.CreateTexture2D(desc);
+            _hasPending = false;
+        }
+
+        if (_probe == null)
+        {
+            var probeDesc = new Texture2DDescription
+            {
+                Width = 8,
+                Height = 8,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = format,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Staging,
+                BindFlags = BindFlags.None,
+                CPUAccessFlags = CpuAccessFlags.Read,
+                MiscFlags = ResourceOptionFlags.None,
+            };
+            _probe = _d3d.CreateTexture2D(probeDesc);
+            _probePending = false;
+        }
     }
 
     public System.Drawing.Bitmap? ReadGoodBitmap()

@@ -1384,10 +1384,14 @@ internal sealed partial class OverlayForm : Form
         _wsLabelDrag = null;
         SetDesktopIconsHidden(false);
 
-        if (!NativeMethods.IsWindows11) _captures?.LogState("close");
-        _captures?.SaveSnapshots();
-        _captures?.PauseAll();
-        _captures?.PauseWallpaper();
+        if (_captures != null)
+        {
+            _captures.SaveSnapshots();
+            _captures.ClearStaticWallpaper();
+            _captures.PauseAll();
+            _captures.PauseWallpaper();
+            _captures.TrimCaches();
+        }
         Hide();
         LayoutStore.Save(SavedPositions);
         SizeStore.Save(SavedSizes);
@@ -1907,11 +1911,28 @@ internal sealed partial class OverlayForm : Form
         }
     }
 
+    private long _lastFrameTicks;
+    private const double TargetFrameMs = 15.5; // cap redraw at ~60 fps even on 120/144 Hz panels
+
     private void OnIdle(object? sender, EventArgs e)
     {
-
         while (_open && !MessagePending())
+        {
+            long now = _clock.ElapsedTicks;
+            if (_lastFrameTicks != 0)
+            {
+                double sinceMs = (now - _lastFrameTicks) * 1000.0 / Stopwatch.Frequency;
+                if (sinceMs < TargetFrameMs)
+                {
+                    int wait = (int)Math.Ceiling(TargetFrameMs - sinceMs);
+                    if (wait > 0) System.Threading.Thread.Sleep(Math.Min(wait, 16));
+                    if (!_open || MessagePending()) break;
+                }
+            }
+            _lastFrameTicks = _clock.ElapsedTicks;
             Frame();
+        }
+        _lastFrameTicks = 0;
     }
 
     private static bool MessagePending() =>
@@ -2034,8 +2055,10 @@ internal sealed partial class OverlayForm : Form
             {
                 if (_warmup > 0f) _captures?.UpdateStaggered(2);
             }
-            else if (_captureT >= 1f / 60f)
+            else if (_captureT >= 1f / 30f)
             {
+                // Live previews at 30 fps while the camera is idle: halves capture texture
+                // copies and GPU readback with no visible loss for static windows.
                 _captureT = 0f;
                 _captures?.Update();
             }

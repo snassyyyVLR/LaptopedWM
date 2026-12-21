@@ -315,16 +315,24 @@ internal sealed class CaptureManager : IDisposable
 
     public void PauseAll()
     {
-        if (WindowCapture.BorderRemovable) return;
+        // Tear down every capture session/frame pool while hidden, including on Windows 11.
+        // Keeping sessions warm cost background GPU/CPU and pool VRAM for every open window;
+        // reopening resumes them through RefreshAll/Resume.
         foreach (var cap in _caps.Values) cap.Pause();
         _wallpaper?.Pause();
     }
 
     public void ResumeAll()
     {
-        if (WindowCapture.BorderRemovable) return;
         foreach (var cap in _caps.Values) cap.Resume();
         _wallpaper?.Resume();
+    }
+
+    /// <summary>Releases cached snapshot bitmaps (they reload from disk on demand).</summary>
+    public void TrimCaches()
+    {
+        foreach (var bmp in _snapCache.Values) bmp?.Dispose();
+        _snapCache.Clear();
     }
 
     // The wallpaper capture runs a free-threaded frame pool on the Wallpaper Engine window. On
