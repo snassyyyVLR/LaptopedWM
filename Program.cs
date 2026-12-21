@@ -44,6 +44,8 @@ internal static class Program
 
         // Some WinRT/GraphicsCapture plumbing can leave foreground threads alive briefly after
         // the message loop ends; disposal (including touchpad-setting restore) already ran.
-        Environment.Exit(0);
+        // Use TerminateProcess rather than Environment.Exit: managed shutdown/finalizers can
+        // stall on D3D/WGC resources and leave a stray process holding the single-instance lock.
+        Native.NativeMethods.TerminateProcess(Native.NativeMethods.GetCurrentProcess(), 0);
     }
 }

@@ -369,8 +369,40 @@ internal sealed partial class OverlayForm : Form
     {
         if (Interlocked.Exchange(ref _exitRequested, 1) != 0) return;
         Core.Log.Write("exit: requested");
-        try { _tray.Visible = false; _tray.Dispose(); } catch { }
+
+        // Remove every LaptopedWM window from the screen before any cleanup. If the overlay is
+        // open it is full-screen topmost; leaving it alive during shutdown looks like the desktop
+        // froze and leaves no tray icon to recover with.
+        try
+        {
+            foreach (Form form in Application.OpenForms.Cast<Form>().ToArray())
+            {
+                try { form.TopMost = false; form.Hide(); } catch { }
+            }
+            TopMost = false;
+            Hide();
+        }
+        catch (Exception ex) { Core.Log.Ex("exit: hide windows", ex); }
+
+        try { _tray.Visible = false; } catch { }
         try { SetDesktopIconsHidden(false); } catch { }
+        try { SystemTouchpadSettings.Restore(); } catch (Exception ex) { Core.Log.Ex("exit: restore touchpad", ex); }
+
+        // Safety net: if any cleanup below stalls, kill the process anyway. Never rely on a
+        // graceful WinForms/D3D/WGC teardown here; it can leave a stray process holding the
+        // single-instance mutex and (when the overlay is visible) a stuck topmost window.
+        var watchdog = new Thread(() =>
+        {
+            Thread.Sleep(2000);
+            try { SystemTouchpadSettings.Restore(); } catch { }
+            try { NativeMethods.TerminateProcess(NativeMethods.GetCurrentProcess(), 0); } catch { }
+        })
+        {
+            IsBackground = true,
+            Name = "LaptopedWM exit watchdog",
+        };
+        watchdog.Start();
+
         try
         {
             LayoutStore.Save(SavedPositions);
@@ -382,12 +414,15 @@ internal sealed partial class OverlayForm : Form
         catch (Exception ex) { Core.Log.Ex("exit: save state", ex); }
         try { DisposeTouchpad(); } catch { }
         try { DisposeRawTouchpad(); } catch { }
-        try { SystemTouchpadSettings.Restore(); } catch (Exception ex) { Core.Log.Ex("exit: restore touchpad", ex); }
         try { _hook.Dispose(); } catch { }
-        // Do not rely on Application.Exit/Dispose: WGC/D3D teardown can stall and leave the
-        // process (and its single-instance mutex) alive after the tray Exit command.
+        try { _tray.Dispose(); } catch { }
+
         Core.Log.Write("exit: terminating process");
-        Environment.Exit(0);
+        if (!NativeMethods.TerminateProcess(NativeMethods.GetCurrentProcess(), 0))
+        {
+            Core.Log.Write("exit: TerminateProcess failed; falling back to Environment.Exit");
+            Environment.Exit(0);
+        }
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
