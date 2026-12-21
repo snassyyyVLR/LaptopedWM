@@ -543,63 +543,99 @@ internal sealed partial class OverlayForm
         catch (Exception ex) { Log.Ex("ToggleOverview", ex); }
     }
 
-    /// <summary>Bookmarks store only the world position; the current zoom level is kept.</summary>
+    /// <summary>
+    /// Restores a bookmarked view. Desktop-specific bookmarks point at that desktop's shelf
+    /// preview on the current canvas (instead of applying the stored world coordinates of a
+    /// different desktop's layout); pressing Enter on the preview switches desktop and activates it.
+    /// </summary>
     private void JumpBookmark(int n)
     {
         if (!_open || _committing) return;
         try
         {
             string key = n.ToString();
-            if (!_viewState.Bookmarks.TryGetValue(key, out Vector2 pos) ||
-                !float.IsFinite(pos.X) || !float.IsFinite(pos.Y))
+            bool hasPos = _viewState.Bookmarks.TryGetValue(key, out Vector2 pos) &&
+                          float.IsFinite(pos.X) && float.IsFinite(pos.Y);
+            if (!hasPos)
             {
                 TouchpadDebug.Write($"JumpBookmark({n}): not set");
                 return;
             }
-            _camera.TweenTo(pos, _camera.TargetZoom, 0.34f, easeOut: true);
-            FocusBookmarkTarget(n, pos);
-            TouchpadDebug.Write($"JumpBookmark({n}) -> ({pos.X:0.#},{pos.Y:0.#}) selected={_selected}");
+
+            Guid? savedDesktop = BookmarkDesktop(key);
+            _viewState.Focus.TryGetValue(key, out string? appKey);
+            _viewState.FocusExe.TryGetValue(key, out string? exe);
+            _viewState.FocusTitle.TryGetValue(key, out string? title);
+            IntPtr probeHwnd = string.IsNullOrEmpty(appKey) && string.IsNullOrEmpty(exe)
+                ? IntPtr.Zero
+                : WindowScanner.FindWindowForBookmark(exe, appKey, title);
+            // Older bookmarks have no FocusDesktop; infer it from the real window so same-app
+            // windows on the current desktop are not confused with the bookmarked one.
+            if (!savedDesktop.HasValue && probeHwnd != IntPtr.Zero)
+                savedDesktop = VirtualDesktop.GetWindowDesktopId(probeHwnd);
+            Guid? currentDesktop = VirtualDesktop.ReadDesktopOrder().current;
+            bool targetOtherDesktop = savedDesktop.HasValue && currentDesktop.HasValue &&
+                                      savedDesktop.Value != currentDesktop.Value;
+
+            int idx = BookmarkResolver.FindItem(_items, savedDesktop, appKey, title);
+            if (idx >= 0)
+            {
+                WindowItem target = _items[idx];
+                _bookmarkTargetHwnd = IntPtr.Zero;
+                _selected = idx;
+                if (target.IsOtherDesktop || targetOtherDesktop)
+                {
+                    _camera.TweenTo(target.WorldCenter, _camera.TargetZoom, 0.34f, easeOut: true);
+                    TouchpadDebug.Write($"JumpBookmark({n}): other-desktop shelf preview idx={idx} ({target.DesktopLabel})");
+                }
+                else if (hasPos)
+                {
+                    _camera.TweenTo(pos, _camera.TargetZoom, 0.34f, easeOut: true);
+                    TouchpadDebug.Write($"JumpBookmark({n}) -> ({pos.X:0.#},{pos.Y:0.#}) selected={_selected}");
+                }
+                else
+                {
+                    _camera.TweenTo(target.WorldCenter, _camera.TargetZoom, 0.34f, easeOut: true);
+                }
+                return;
+            }
+
+            // No matching tile is visible: fall back to the real window (may be on another desktop).
+            IntPtr hwnd = probeHwnd;
+            if (hwnd != IntPtr.Zero)
+            {
+                _bookmarkTargetHwnd = hwnd;
+                _selected = -1;
+                Guid? hwndDesktop = VirtualDesktop.GetWindowDesktopId(hwnd);
+                if (hwndDesktop.HasValue && currentDesktop.HasValue && hwndDesktop.Value != currentDesktop.Value)
+                {
+                    int shelfIdx = _items.FindIndex(it => it.IsOtherDesktop && it.DesktopId == hwndDesktop);
+                    if (shelfIdx >= 0)
+                        _camera.TweenTo(_items[shelfIdx].WorldCenter, _camera.TargetZoom, 0.34f, easeOut: true);
+                }
+                else if (hasPos)
+                {
+                    _camera.TweenTo(pos, _camera.TargetZoom, 0.34f, easeOut: true);
+                }
+                TouchpadDebug.Write($"JumpBookmark({n}): cross-desktop target 0x{hwnd.ToInt64():X}");
+                return;
+            }
+
+            if (hasPos && !targetOtherDesktop)
+            {
+                _camera.TweenTo(pos, _camera.TargetZoom, 0.34f, easeOut: true);
+                int near = NearestItemToWorld(pos);
+                if (near >= 0) _selected = near;
+            }
+            TouchpadDebug.Write($"JumpBookmark({n}): no matching tile or window");
         }
         catch (Exception ex) { Log.Ex("JumpBookmark", ex); }
     }
 
-    /// <summary>
-    /// Makes a bookmark useful for keyboard chaining: jumping to it also selects the tile that
-    /// was focused when the bookmark was saved (or the nearest tile to the bookmark position if
-    /// that app is gone). Pressing Enter afterwards opens that app immediately.
-    /// </summary>
-    private void FocusBookmarkTarget(int n, Vector2 worldPoint)
-    {
-        _bookmarkTargetHwnd = IntPtr.Zero;
-        string key = n.ToString();
-        string? appKey = _viewState.Focus.TryGetValue(key, out string? saved) ? saved : null;
-
-        int idx = string.IsNullOrEmpty(appKey) || _items.Count == 0
-            ? -1
-            : _items.FindIndex(it => it.AppKey == appKey);
-        if (idx >= 0)
-        {
-            _selected = idx;
-            return;
-        }
-
-        // The app may be on another virtual desktop (hidden/cloaked from the normal scan).
-        _viewState.FocusExe.TryGetValue(key, out string? exe);
-        _viewState.FocusTitle.TryGetValue(key, out string? title);
-        IntPtr hwnd = string.IsNullOrEmpty(appKey) && string.IsNullOrEmpty(exe)
-            ? IntPtr.Zero
-            : WindowScanner.FindWindowForBookmark(exe, appKey, title);
-        if (hwnd != IntPtr.Zero)
-        {
-            _bookmarkTargetHwnd = hwnd;
-            _selected = -1;
-            TouchpadDebug.Write($"JumpBookmark({n}): cross-desktop target 0x{hwnd.ToInt64():X}");
-            return;
-        }
-
-        int near = NearestItemToWorld(worldPoint);
-        if (near >= 0) _selected = near;
-    }
+    private Guid? BookmarkDesktop(string key) =>
+        _viewState.FocusDesktop.TryGetValue(key, out string? value)
+            ? BookmarkResolver.ParseDesktop(value)
+            : null;
 
     private int NearestItemToWorld(Vector2 p)
     {
@@ -646,19 +682,23 @@ internal sealed partial class OverlayForm
             string appKey = _viewState.Focus.TryGetValue(key, out string? savedKey) ? savedKey : "";
             string title = _viewState.FocusTitle.TryGetValue(key, out string? savedTitle) ? savedTitle : "";
             _viewState.FocusExe.TryGetValue(key, out string? exe);
+            Guid? savedDesktop = BookmarkDesktop(key);
+            IntPtr exactHwnd = (!string.IsNullOrEmpty(appKey) || !string.IsNullOrEmpty(exe))
+                ? WindowScanner.FindWindowForBookmark(exe, appKey, title)
+                : IntPtr.Zero;
+            if (!savedDesktop.HasValue && exactHwnd != IntPtr.Zero)
+                savedDesktop = VirtualDesktop.GetWindowDesktopId(exactHwnd);
             IntPtr hwnd = IntPtr.Zero;
 
-            if (!string.IsNullOrEmpty(appKey) && _items.Count > 0)
+            int matchIdx = BookmarkResolver.FindItem(_items, savedDesktop, appKey, title);
+            if (matchIdx >= 0)
             {
-                WindowItem? current = _items.Find(it => it.AppKey == appKey);
-                if (current != null)
-                {
-                    hwnd = current.Hwnd;
-                    title = current.Title;
-                }
+                WindowItem current = _items[matchIdx];
+                hwnd = current.Hwnd;
+                title = current.Title;
             }
-            if (hwnd == IntPtr.Zero && (!string.IsNullOrEmpty(appKey) || !string.IsNullOrEmpty(exe)))
-                hwnd = WindowScanner.FindWindowForBookmark(exe, appKey, title);
+            if (hwnd == IntPtr.Zero && exactHwnd != IntPtr.Zero)
+                hwnd = exactHwnd;
 
             if (string.IsNullOrWhiteSpace(title))
                 title = !string.IsNullOrWhiteSpace(appKey) ? appKey : $"Bookmark {slot}";
@@ -740,6 +780,7 @@ internal sealed partial class OverlayForm
         changed |= _viewState.Focus.Remove(key);
         changed |= _viewState.FocusExe.Remove(key);
         changed |= _viewState.FocusTitle.Remove(key);
+        changed |= _viewState.FocusDesktop.Remove(key);
         if (changed)
         {
             ViewStateStore.Save(_viewState);
@@ -753,6 +794,7 @@ internal sealed partial class OverlayForm
         _viewState.Focus.Clear();
         _viewState.FocusExe.Clear();
         _viewState.FocusTitle.Clear();
+        _viewState.FocusDesktop.Clear();
         ViewStateStore.Save(_viewState);
         RefreshBookmarkCards();
     }
@@ -771,12 +813,16 @@ internal sealed partial class OverlayForm
                 _viewState.Focus[key] = target.AppKey;
                 _viewState.FocusExe[key] = NativeMethods.ProcessPath(target.Hwnd);
                 _viewState.FocusTitle[key] = target.Title;
+                Guid? desktop = target.DesktopId ?? VirtualDesktop.ReadDesktopOrder().current;
+                if (desktop.HasValue) _viewState.FocusDesktop[key] = desktop.Value.ToString("N");
+                else _viewState.FocusDesktop.Remove(key);
             }
             else
             {
                 _viewState.Focus.Remove(key);
                 _viewState.FocusExe.Remove(key);
                 _viewState.FocusTitle.Remove(key);
+                _viewState.FocusDesktop.Remove(key);
             }
             ViewStateStore.Save(_viewState);
             RefreshBookmarkCards();

@@ -528,6 +528,10 @@ internal sealed partial class OverlayForm : Form
         }
 
         _items = Grouper.Stack(raw, Mru, _promoted);
+        // Migrate positions saved by older versions (keyed by bare AppKey) into per-desktop keys.
+        foreach (var it in _items)
+            if (!SavedPositions.ContainsKey(it.LayoutKey) && SavedPositions.TryGetValue(it.AppKey, out Vector2 legacy))
+                SavedPositions[it.LayoutKey] = legacy;
         LayoutManager.Arrange(_items, SavedPositions, PinBoxes(null));
 
         var scanRank = new Dictionary<IntPtr, int>(raw.Count);
@@ -667,7 +671,12 @@ internal sealed partial class OverlayForm : Form
     {
         _drillApp = null;
 
-        foreach (var it in _items) SavedPositions.Remove(it.AppKey);
+        foreach (var it in _items)
+        {
+            if (it.IsOtherDesktop) continue;
+            SavedPositions.Remove(it.LayoutKey);
+            if (it.LayoutKey != it.AppKey) SavedPositions.Remove(it.AppKey);
+        }
         BuildItems();
         _captures?.Sync(_allWindows);
         _selected = _items.Count > 0 ? 0 : -1;
@@ -1992,7 +2001,7 @@ internal sealed partial class OverlayForm : Form
     private static void Remember(WindowItem it)
     {
         if (it.IsOtherDesktop) return; // shelf positions are derived, never persisted
-        SavedPositions[it.AppKey] = it.Sliding ? it.SlideTarget : it.WorldPos;
+        SavedPositions[it.LayoutKey] = it.Sliding ? it.SlideTarget : it.WorldPos;
     }
 
     private void UpdateSnapTarget()

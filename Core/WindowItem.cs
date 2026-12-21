@@ -23,6 +23,10 @@ internal sealed class WindowItem
     public string? DesktopLabel { get; set; }
     public int DesktopIndex { get; set; } = -1;
 
+    /// <summary>Persisted-layout key: per desktop, so identical apps on different virtual desktops
+    /// keep independent positions (legacy entries used the bare AppKey).</summary>
+    public string LayoutKey => DesktopId.HasValue ? $"{DesktopId.Value:N}|{AppKey}" : AppKey;
+
     public int StackCount { get; set; } = 1;
 
     public List<IntPtr> StackHwnds { get; set; } = new();

@@ -22,6 +22,9 @@ internal sealed class ViewStateData
 
     /// <summary>Slot -> focused window title (disambiguates multiple windows of the same app).</summary>
     public Dictionary<string, string> FocusTitle { get; set; } = new();
+
+    /// <summary>Slot -> virtual desktop ID where the focused tile lived at save time.</summary>
+    public Dictionary<string, string> FocusDesktop { get; set; } = new();
 }
 
 internal static class ViewStateStore
@@ -51,6 +54,7 @@ internal static class ViewStateStore
             data.Focus ??= new Dictionary<string, string>();
             data.FocusExe ??= new Dictionary<string, string>();
             data.FocusTitle ??= new Dictionary<string, string>();
+            data.FocusDesktop ??= new Dictionary<string, string>();
             return data;
         }
         catch (Exception ex)

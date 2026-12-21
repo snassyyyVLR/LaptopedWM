@@ -113,10 +113,14 @@ Settings → Customize → Trackpad.
 Windows on other virtual desktops are enumerated through `IVirtualDesktopManager` and shown as
 compact preview tiles in labelled `Desktop N` groups to the right of the current canvas. Select
 a tile (arrow keys or click) and press `Enter` — LaptopedWM switches to that desktop, waits for
-the window to become current, and activates it. Windows on a non-current desktop are cloaked by
-DWM, so Windows Graphics Capture cannot stream them live; the tiles use the last saved snapshot,
-then the app icon and title when no snapshot exists. Move a window to the current desktop once
-and it will have a fresh snapshot the next time you leave it behind.
+the window to become current, and activates it. Tile positions are saved per virtual desktop, so
+the same app open on two desktops keeps independent positions. Bookmarks remember the desktop
+they were saved on: jumping to a bookmark for another desktop focuses that desktop's preview in
+the shelf group instead of applying the other desktop's canvas coordinates; press `Enter` on the
+preview to switch there. Windows on a non-current desktop are cloaked by DWM, so Windows
+Graphics Capture cannot stream them live; the tiles use the last saved snapshot, then the app
+icon and title when no snapshot exists. Move a window to the current desktop once and it will
+have a fresh snapshot the next time you leave it behind.
 
 ### In-overlay keyboard shortcuts
 

@@ -15,7 +15,7 @@ internal static class LayoutManager
 
         foreach (var it in items)
         {
-            if (saved.TryGetValue(it.AppKey, out var p) && !OverlapsPlaced(p, it.WorldSize, placed))
+            if (saved.TryGetValue(it.LayoutKey, out var p) && !OverlapsPlaced(p, it.WorldSize, placed))
             {
                 it.WorldPos = p;
                 placed.Add(it);
@@ -28,14 +28,14 @@ internal static class LayoutManager
         else
             foreach (var it in toPlace)
             {
-                it.WorldPos = saved.TryGetValue(it.AppKey, out var want)
+                it.WorldPos = saved.TryGetValue(it.LayoutKey, out var want)
                     ? FindNearestFree(it, want, placed, obstacles)
                     : FindFreeSpot(it, placed, obstacles);
                 placed.Add(it);
             }
 
         foreach (var it in items)
-            saved[it.AppKey] = it.WorldPos;
+            saved[it.LayoutKey] = it.WorldPos;
     }
 
     private static Vector2 FindFreeSpot(WindowItem it, List<WindowItem> placed,

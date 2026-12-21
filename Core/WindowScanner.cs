@@ -27,6 +27,7 @@ internal static class WindowScanner
     {
         var results = new List<WindowItem>();
         IntPtr shell = GetShellWindow();
+        Guid? currentDesktop = VirtualDesktop.ReadDesktopOrder().current;
 
         EnumWindows((hWnd, _) =>
         {
@@ -102,6 +103,7 @@ internal static class WindowScanner
                 WorldPos = new Vector2(x, y),
                 WorldSize = size,
                 IsMinimized = minimized,
+                DesktopId = VirtualDesktop.GetWindowDesktopId(hWnd) ?? currentDesktop,
             });
             return true;
         }, IntPtr.Zero);

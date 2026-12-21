@@ -18,6 +18,7 @@ public class ViewStateStoreTests
             data.Focus["1"] = "code|Chrome_WidgetWin_1";
             data.FocusExe["1"] = @"C:\Apps\Code.exe";
             data.FocusTitle["1"] = "Project - Code";
+            data.FocusDesktop["1"] = "941ef2f2-720c-40fa-951d-e54a13fb69c7";
 
             ViewStateStore.Save(data, file);
             ViewStateData loaded = ViewStateStore.Load(file);
@@ -28,6 +29,7 @@ public class ViewStateStoreTests
             Assert.Equal("code|Chrome_WidgetWin_1", loaded.Focus["1"]);
             Assert.Equal(@"C:\Apps\Code.exe", loaded.FocusExe["1"]);
             Assert.Equal("Project - Code", loaded.FocusTitle["1"]);
+            Assert.Equal("941ef2f2-720c-40fa-951d-e54a13fb69c7", loaded.FocusDesktop["1"]);
             Assert.Contains("\"X\"", File.ReadAllText(file));
         }
         finally
