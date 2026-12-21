@@ -118,7 +118,9 @@ the same app open on two desktops keeps independent positions. Bookmarks remembe
 they were saved on: jumping to a bookmark for another desktop focuses that desktop's preview in
 the shelf group instead of applying the other desktop's canvas coordinates; press `Enter` on the
 preview to switch there. On the same desktop, jumping to a bookmark restores its saved canvas
-view; bookmarks saved from a shelf preview center the tile instead of reusing shelf coordinates.
+view relative to the bookmarked tile, so if that tile is moved the bookmark follows it instead of
+returning to stale coordinates; bookmarks saved from a shelf preview center the tile instead of
+reusing shelf coordinates.
 Windows on a non-current desktop are cloaked by DWM, so Windows
 Graphics Capture cannot stream them live; the tiles use the last saved snapshot, then the app
 icon and title when no snapshot exists. Move a window to the current desktop once and it will

@@ -28,6 +28,10 @@ internal sealed class ViewStateData
 
     /// <summary>Slot -> true when the bookmark was saved while focusing a cross-desktop shelf preview.</summary>
     public Dictionary<string, bool> FocusShelf { get; set; } = new();
+
+    /// <summary>Slot -> camera target offset relative to the focused tile center; keeps bookmarks
+    /// following a tile when it is moved on the canvas.</summary>
+    public Dictionary<string, Vector2> BookmarkOffset { get; set; } = new();
 }
 
 internal static class ViewStateStore
@@ -59,6 +63,7 @@ internal static class ViewStateStore
             data.FocusTitle ??= new Dictionary<string, string>();
             data.FocusDesktop ??= new Dictionary<string, string>();
             data.FocusShelf ??= new Dictionary<string, bool>();
+            data.BookmarkOffset ??= new Dictionary<string, Vector2>();
             return data;
         }
         catch (Exception ex)

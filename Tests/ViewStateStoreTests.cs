@@ -20,6 +20,7 @@ public class ViewStateStoreTests
             data.FocusTitle["1"] = "Project - Code";
             data.FocusDesktop["1"] = "941ef2f2-720c-40fa-951d-e54a13fb69c7";
             data.FocusShelf["1"] = true;
+            data.BookmarkOffset["1"] = new Vector2(40f, -25f);
 
             ViewStateStore.Save(data, file);
             ViewStateData loaded = ViewStateStore.Load(file);
@@ -32,6 +33,7 @@ public class ViewStateStoreTests
             Assert.Equal("Project - Code", loaded.FocusTitle["1"]);
             Assert.Equal("941ef2f2-720c-40fa-951d-e54a13fb69c7", loaded.FocusDesktop["1"]);
             Assert.True(loaded.FocusShelf["1"]);
+            Assert.Equal(new Vector2(40f, -25f), loaded.BookmarkOffset["1"]);
             Assert.Contains("\"X\"", File.ReadAllText(file));
         }
         finally

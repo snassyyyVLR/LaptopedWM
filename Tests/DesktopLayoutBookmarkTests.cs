@@ -62,6 +62,36 @@ public class DesktopLayoutBookmarkTests
     }
 
     [Fact]
+    public void BookmarkDestinationFollowsMovedTileViaRelativeOffset()
+    {
+        var target = Item("brave|Chrome_WidgetWin_1", DesktopA, "Brave A", new IntPtr(1));
+        target.WorldPos = new Vector2(100, 200); // center (500, 500)
+        var offset = new Vector2(50, -30);
+        Vector2 first = BookmarkResolver.ResolveDestination(target, false, true, offset);
+        Assert.Equal(new Vector2(550, 470), first);
+
+        target.WorldPos = new Vector2(1000, 800); // center (1400, 1100)
+        Vector2 afterMove = BookmarkResolver.ResolveDestination(target, false, true, offset);
+        Assert.Equal(new Vector2(1450, 1070), afterMove);
+    }
+
+    [Fact]
+    public void BookmarkDestinationUsesTileCenterWithoutOffsetOrForShelfPreview()
+    {
+        var target = Item("brave|Chrome_WidgetWin_1", DesktopA, "Brave A", new IntPtr(1));
+        target.WorldPos = new Vector2(1000, 800);
+        Assert.Equal(new Vector2(1400, 1100),
+            BookmarkResolver.ResolveDestination(target, false, false, new Vector2(50, -30)));
+
+        var shelf = Item("brave|Chrome_WidgetWin_1", DesktopB, "Brave B", new IntPtr(2));
+        shelf.IsOtherDesktop = true;
+        Assert.Equal(shelf.WorldCenter,
+            BookmarkResolver.ResolveDestination(shelf, false, true, new Vector2(50, -30)));
+        Assert.Equal(target.WorldCenter,
+            BookmarkResolver.ResolveDestination(target, true, true, new Vector2(50, -30)));
+    }
+
+    [Fact]
     public void BookmarkResolverFallsBackToAppKeyWhenDesktopIsUnknown()
     {
         var current = Item("brave|Chrome_WidgetWin_1", DesktopA, "Brave A", new IntPtr(1));
