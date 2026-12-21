@@ -1413,7 +1413,7 @@ internal sealed class Renderer : IDisposable
                     new Rect(0, _safeTop + 22f, _width, 30f), _text, DrawTextOptions.Clip);
 
             if (_theme.ShowHints)
-                _d2d.DrawText("drag / 2-finger scroll pan · pinch or Ctrl+wheel zoom · 4-finger swipe focus · Home / overview & bookmarks in Settings · click/Enter switch · Esc",
+                _d2d.DrawText("drag tile to arrange · drag canvas / 2-finger scroll pan · pinch or Ctrl+wheel zoom · 4-finger swipe focus · Home / overview & bookmarks in Settings · click/Enter switch · Esc",
                     _hintFormat, new Rect(0, _height - _safeBottom - 34f, _width, 24f), _textDim, DrawTextOptions.Clip);        }
 
         _text.Opacity = 1f;

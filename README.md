@@ -9,14 +9,17 @@ previews, then switch, stack, arrange, annotate, and snap them however you want.
 
 ## Features
 
-- **Infinite canvas.** Drag, two-finger scroll, pinch, and flick through live previews of every window.
+- **Infinite canvas.** Drag any tile to rearrange it manually (releasing snaps it to the nearest
+  non-overlapping spot); drag empty canvas, two-finger scroll, pinch, and flick through live
+  previews of every window.
 - **Real MRU ordering.** Alt+Tab cycles through open windows in real most-recently-used order.
 - **Seamless switching.** The chosen preview fades away smoothly into the real window.
 - **App stacks and drill-down.** Windows of the same app form a tile; click the tile to unfold its windows.
 - **Pinboard mode.** Paste any image or stickies from the clipboard onto the canvas.
 - **Paint mode.** Draw freely on the canvas.
 - **Live editing.** Edit colors, grid, tile style, glow, animations, background, wallpaper, etc.
-- **Drag to tile (beta).** Drop one window's tile onto another to snap real windows side-by-side.
+- **Drag to tile (beta).** With **Drag-to-tile windows** enabled in Settings, drop one window's
+  tile onto another to snap the real windows side-by-side.
 - **Laptop / Precision Touchpad support.** Gesture takeover, wheel pan/zoom, pinch zoom, momentum, and per-gesture toggles.
 - **Configurable shortcuts.** Rebind every in-canvas shortcut (overview, home, zoom, bookmarks, screenshot, etc.) in Settings → Hotkeys.
 - **driftwm-inspired view navigation.** Home/overview toggles, bookmark bar + bookmarks 1–4,
@@ -115,6 +118,10 @@ and it will have a fresh snapshot the next time you leave it behind.
 All of these defaults can be changed in **Settings (the arrow tab in the overlay) → Hotkeys**.
 The legacy alternate keys (`Home`, `M`, `Z`, numpad `+`/`-`/`0`/digits) keep working only while
 the primary binding is still at its default.
+
+**Mouse:** drag a tile to move it; on release it settles into the nearest free spot so tiles do
+not overlap. Hold `Shift` while dragging to move a connected cluster together (`Alt+drag` and
+`middle-drag` still work too). Click a tile to switch to it. Drag empty canvas to pan.
 
 | Key | Action |
 | --- | --- |

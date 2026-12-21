@@ -47,6 +47,8 @@ internal sealed partial class OverlayForm : Form
     private float _spawnFade = 1f;
 
     private int _tileDrag = -1;
+    private bool _tileDragMoved;
+    private bool _tileDragClickable;
     private HashSet<WindowItem>? _dragCluster;
     private Point _tileDownMouse;
     private int _drillOnClick = -1;
@@ -527,6 +529,8 @@ internal sealed partial class OverlayForm : Form
 
         _drillApp = appKey;
         _tileDrag = -1;
+        _tileDragMoved = false;
+        _tileDragClickable = false;
         _dragCluster = null;
         _hoverIndex = -1;
         _hoverClose = false;
@@ -1075,6 +1079,8 @@ internal sealed partial class OverlayForm : Form
         _commitTargetHwnd = IntPtr.Zero;
         _bookmarkTargetHwnd = IntPtr.Zero;
         _tileDrag = -1;
+        _tileDragMoved = false;
+        _tileDragClickable = false;
         _dragCluster = null;
         _drillOnClick = -1;
         _rescanT = 0f;
@@ -1877,8 +1883,11 @@ internal sealed partial class OverlayForm : Form
         Remember(_items[_selected]);
     }
 
-    private static void Remember(WindowItem it) =>
+    private static void Remember(WindowItem it)
+    {
+        if (it.IsOtherDesktop) return; // shelf positions are derived, never persisted
         SavedPositions[it.AppKey] = it.Sliding ? it.SlideTarget : it.WorldPos;
+    }
 
     private void UpdateSnapTarget()
     {
@@ -1892,6 +1901,7 @@ internal sealed partial class OverlayForm : Form
         {
             if (i == _tileDrag) continue;
             var b = _items[i];
+            if (b.IsOtherDesktop) continue; // window snapping only applies to the current desktop
             float ox = MathF.Max(0f, MathF.Min(a.WorldPos.X + a.WorldSize.X, b.WorldPos.X + b.WorldSize.X) - MathF.Max(a.WorldPos.X, b.WorldPos.X));
             float oy = MathF.Max(0f, MathF.Min(a.WorldPos.Y + a.WorldSize.Y, b.WorldPos.Y + b.WorldSize.Y) - MathF.Max(a.WorldPos.Y, b.WorldPos.Y));
             float overlap = ox * oy;
@@ -2321,6 +2331,18 @@ internal sealed partial class OverlayForm : Form
         bool alt = (ModifierKeys & Keys.Alt) != 0;
         bool shift = (ModifierKeys & Keys.Shift) != 0;
 
+        // Plain left-drag on a tile moves the tile (click without moving still switches to it).
+        // Empty-canvas left-drag continues to pan the camera below.
+        if (e.Button == MouseButtons.Left && !alt)
+        {
+            int hit = HitTest(e.Location);
+            if (hit >= 0 && !Drilled && !_items[hit].IsOtherDesktop)
+            {
+                BeginTileDrag(hit, shift, clickable: true, middle: false, at: e.Location);
+                return;
+            }
+        }
+
         if (e.Button == MouseButtons.Middle || (e.Button == MouseButtons.Left && alt))
         {
             int hit = HitTest(e.Location);
@@ -2332,18 +2354,9 @@ internal sealed partial class OverlayForm : Form
                     PromoteToCanvas(_items[hit].Hwnd);
                     return;
                 }
-                if (!Drilled)
-                {
-                    _tileDrag = hit;
-                    _items[hit].Sliding = false;
-                    _selected = hit;
-                    _lastMouse = e.Location;
-                    _tileDownMouse = e.Location;
-
-                    _drillOnClick = (e.Button == MouseButtons.Middle && _items[hit].StackCount > 1) ? hit : -1;
-
-                    _dragCluster = shift ? Snapping.GetCluster(_items[hit], _items) : null;
-                }
+                if (!Drilled && !_items[hit].IsOtherDesktop)
+                    BeginTileDrag(hit, shift, clickable: false,
+                        middle: e.Button == MouseButtons.Middle, at: e.Location);
             }
             return;
         }
@@ -2355,6 +2368,21 @@ internal sealed partial class OverlayForm : Form
         _lastMouse = e.Location;
         _dragVel = Vector2.Zero;
         _lastMoveTicks = _clock.ElapsedTicks;
+    }
+
+    private void BeginTileDrag(int hit, bool shift, bool clickable, bool middle, Point at)
+    {
+        _tileDrag = hit;
+        _tileDragMoved = false;
+        _tileDragClickable = clickable;
+        _items[hit].Sliding = false;
+        _selected = hit;
+        _lastMouse = _tileDownMouse = at;
+        _snapTarget = -1;
+        _drillOnClick = (middle && _items[hit].StackCount > 1) ? hit : -1;
+        _dragCluster = shift ? Snapping.GetCluster(_items[hit], _items) : null;
+        if (_dragCluster != null)
+            foreach (var m in _dragCluster) m.Sliding = false;
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -2416,8 +2444,10 @@ internal sealed partial class OverlayForm : Form
                 _lastMouse = e.Location;
                 return;
             }
+            Point dragFrom = _tileDragMoved ? _lastMouse : _tileDownMouse;
+            _tileDragMoved = true;
             _drillOnClick = -1;
-            var worldDelta = new Vector2(e.X - _lastMouse.X, e.Y - _lastMouse.Y) / _camera.Zoom;
+            var worldDelta = new Vector2(e.X - dragFrom.X, e.Y - dragFrom.Y) / _camera.Zoom;
             if (_dragCluster != null)
             {
                 foreach (var m in _dragCluster) { m.WorldPos += worldDelta; Remember(m); }
@@ -2506,11 +2536,32 @@ internal sealed partial class OverlayForm : Form
 
         if (_tileDrag >= 0)
         {
+            // A plain left click starts a tile drag immediately so moving the mouse can arrange
+            // tiles. If the mouse never crossed the drag threshold, treat it as a normal click.
+            if (_tileDragClickable && !_tileDragMoved)
+            {
+                int clickHit = _tileDrag;
+                _tileDrag = -1;
+                _tileDragClickable = false;
+                _tileDragMoved = false;
+                _dragCluster = null;
+                _drillOnClick = -1;
+                _snapTarget = -1;
+                UpdateHover(e.Location);
+                if (_hoverClose && _hoverIndex >= 0 && _hoverIndex < _items.Count)
+                {
+                    CloseTile(_items[_hoverIndex]);
+                    return;
+                }
+                if (clickHit >= 0 && clickHit < _items.Count) BeginCommit(clickHit);
+                return;
+            }
 
             if (_drillOnClick >= 0 && _drillOnClick < _items.Count && _items[_drillOnClick].StackCount > 1)
             {
                 string appKey = _items[_drillOnClick].AppKey;
                 _tileDrag = -1; _dragCluster = null; _drillOnClick = -1;
+                _tileDragClickable = false; _tileDragMoved = false;
                 EnterDrill(appKey);
                 return;
             }
@@ -2525,13 +2576,32 @@ internal sealed partial class OverlayForm : Form
                 IntPtr right = (dragLeft ? b : a).Hwnd;
                 BumpMru(a.Hwnd); BumpMru(b.Hwnd);
                 _snapTarget = -1; _tileDrag = -1; _dragCluster = null; _drillOnClick = -1;
+                _tileDragClickable = false; _tileDragMoved = false;
                 _savedZoom = _camera.Zoom;
                 WindowTiling.SnapSideBySide(left, right, Handle);
                 HideOverlay();
                 return;
             }
 
-            if (_dragCluster == null && _tileDrag < _items.Count)
+            if (_dragCluster != null)
+            {
+                // Resolve the whole cluster as one rigid body so a Shift-dragged group cannot be
+                // left overlapping non-cluster tiles or pins on release.
+                var cluster = _dragCluster.ToList();
+                var group = cluster.Select(m => (m.WorldPos, m.WorldSize)).ToList();
+                var obstacles = new List<(Vector2 pos, Vector2 size)>();
+                foreach (var it in _items)
+                    if (!_dragCluster.Contains(it)) obstacles.Add((it.WorldPos, it.WorldSize));
+                foreach (var pin in _pins) obstacles.Add((pin.Pos, pin.SizeV));
+                Vector2 delta = Collision.ResolveGroup(group, obstacles, 12f);
+                if (delta.LengthSquared() > 0.5f)
+                    foreach (var m in cluster)
+                    {
+                        m.SlideTarget = m.WorldPos + delta;
+                        m.Sliding = true;
+                    }
+            }
+            else if (_tileDrag < _items.Count)
             {
                 var moved = _items[_tileDrag];
                 Vector2 resolved = Collision.Resolve(moved.WorldPos, moved.WorldSize, Obstacles(moved), 12f);
@@ -2543,6 +2613,8 @@ internal sealed partial class OverlayForm : Form
             }
             foreach (var it in _items) Remember(it);
             _tileDrag = -1;
+            _tileDragClickable = false;
+            _tileDragMoved = false;
             _dragCluster = null;
             _snapTarget = -1;
             _drillOnClick = -1;
