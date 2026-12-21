@@ -697,7 +697,12 @@ internal sealed partial class OverlayForm
 
             if (string.IsNullOrWhiteSpace(title))
                 title = !string.IsNullOrWhiteSpace(appKey) ? appKey : $"Bookmark {slot}";
-            _bookmarkCards.Add(new BookmarkCard(slot, title, hwnd, appKey));
+            Guid? cardDesktop = matchIdx >= 0 ? _items[matchIdx].DesktopId : savedDesktop;
+            Guid? currentDesktop = VirtualDesktop.ReadDesktopOrder().current;
+            bool cardOther = matchIdx >= 0
+                ? _items[matchIdx].IsOtherDesktop
+                : cardDesktop.HasValue && currentDesktop.HasValue && cardDesktop.Value != currentDesktop.Value;
+            _bookmarkCards.Add(new BookmarkCard(slot, title, hwnd, appKey, cardDesktop, cardOther));
         }
     }
 

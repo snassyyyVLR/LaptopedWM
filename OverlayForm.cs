@@ -486,7 +486,7 @@ internal sealed partial class OverlayForm : Form
             _renderer = new Renderer(Handle, ClientSize.Width, ClientSize.Height, AppTheme);
             _renderer.ContentFadeProvider = h => _captures?.GetContentFade(h) ?? 1f;
             _renderer.IconProvider = it => _captures?.GetIcon(it);
-            _renderer.SnapshotProvider = it => _captures?.GetSnapshot(it.AppKey);
+            _renderer.SnapshotProvider = it => _captures?.GetSnapshot(it);
         }
         _bitmapProvider ??= h => _captures?.GetBitmap(h);
     }

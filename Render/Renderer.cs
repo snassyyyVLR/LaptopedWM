@@ -292,9 +292,16 @@ internal sealed class Renderer : IDisposable
                 Hwnd = card.Hwnd,
                 Title = card.Title,
                 AppKey = string.IsNullOrEmpty(card.AppKey) ? $"bookmark:{card.Slot}" : card.AppKey,
+                DesktopId = card.DesktopId,
+                IsOtherDesktop = card.IsOtherDesktop,
             };
 
-            ID2D1Bitmap? bmp = card.Hwnd != IntPtr.Zero ? bitmapProvider(card.Hwnd) : null;
+            ID2D1Bitmap? live = card.Hwnd != IntPtr.Zero ? bitmapProvider(card.Hwnd) : null;
+            float liveFade = card.Hwnd != IntPtr.Zero ? (ContentFadeProvider?.Invoke(card.Hwnd) ?? 1f) : 0f;
+            // Only show a fully-ready live frame in bookmark cards. While a capture is warming
+            // up, rebuilding, or belongs to another desktop, use the stable snapshot instead
+            // of flashing a black/partial texture.
+            ID2D1Bitmap? bmp = live != null && liveFade >= 0.999f ? live : null;
             if (bmp == null) bmp = SnapshotProvider?.Invoke(previewItem);
             if (bmp != null)
             {

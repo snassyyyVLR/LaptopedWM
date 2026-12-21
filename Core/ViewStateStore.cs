@@ -8,7 +8,7 @@ namespace LaptopedWM.Core;
 /// %APPDATA%\LaptopedWM\viewstate.json, same pattern as ThemeStore / LayoutStore.
 /// </summary>
 /// <summary>One card in the overlay's bookmark bar (preview + title of the bookmarked app).</summary>
-internal readonly record struct BookmarkCard(int Slot, string Title, IntPtr Hwnd, string AppKey);
+internal readonly record struct BookmarkCard(int Slot, string Title, IntPtr Hwnd, string AppKey, Guid? DesktopId, bool IsOtherDesktop);
 
 internal sealed class ViewStateData
 {

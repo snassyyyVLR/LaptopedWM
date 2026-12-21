@@ -64,7 +64,7 @@ internal sealed class CaptureManager : IDisposable
         foreach (var it in items)
         {
             wanted.Add(it.Hwnd);
-            _appKeys[it.Hwnd] = it.AppKey;
+            _appKeys[it.Hwnd] = it.LayoutKey;
             if (_caps.TryGetValue(it.Hwnd, out var existing))
             {
                 if (!existing.IsClosed) continue;
@@ -245,19 +245,23 @@ internal sealed class CaptureManager : IDisposable
     }
 
     public ID2D1Bitmap? GetBitmap(IntPtr hwnd) =>
-        _caps.TryGetValue(hwnd, out var cap) && !cap.IsClosed ? cap.Bitmap : null;
+        _caps.TryGetValue(hwnd, out var cap) && !cap.IsClosed && cap.HasContent ? cap.Bitmap : null;
 
     private readonly Dictionary<IntPtr, string> _appKeys = new();
     private readonly Dictionary<string, ID2D1Bitmap?> _snapCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTime> _snapSaved = new(StringComparer.Ordinal);
 
-    public ID2D1Bitmap? GetSnapshot(string appKey)
+    public ID2D1Bitmap? GetSnapshot(WindowItem item)
     {
-        if (_snapCache.TryGetValue(appKey, out var cached)) return cached;
+        // Per-desktop+app snapshot key. Do not fall back to the old AppKey-only snapshots here:
+        // with the same app open on two desktops that file is ambiguous and used to show the
+        // wrong window's preview. New snapshots are saved under the desktop-specific key.
+        string snapshotKey = item.LayoutKey;
+        if (_snapCache.TryGetValue(snapshotKey, out var cached)) return cached;
         ID2D1Bitmap? bmp = null;
-        string? path = SnapStore.PathIfExists(appKey);
+        string? path = SnapStore.PathIfExists(snapshotKey);
         if (path != null) bmp = LoadD2D(path);
-        _snapCache[appKey] = bmp;
+        _snapCache[snapshotKey] = bmp;
         return bmp;
     }
 

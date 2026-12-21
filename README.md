@@ -122,9 +122,11 @@ view relative to the bookmarked tile, so if that tile is moved the bookmark foll
 returning to stale coordinates; bookmarks saved from a shelf preview center the tile instead of
 reusing shelf coordinates.
 Windows on a non-current desktop are cloaked by DWM, so Windows
-Graphics Capture cannot stream them live; the tiles use the last saved snapshot, then the app
-icon and title when no snapshot exists. Move a window to the current desktop once and it will
-have a fresh snapshot the next time you leave it behind.
+Graphics Capture cannot stream them live; snapshots are stored per desktop + app (so the same app
+on two desktops never shows the other window's preview), then the app icon and title when no
+snapshot exists. Move a window to the current desktop once and it will have a fresh snapshot the
+next time you leave it behind. Bookmark preview cards use a fully-readied live frame, or the
+stored per-desktop snapshot while a capture is warming up/rebuilding, so they do not flash black.
 
 ### In-overlay keyboard shortcuts
 
