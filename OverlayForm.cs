@@ -52,6 +52,8 @@ internal sealed partial class OverlayForm : Form
     private bool _tileDragClickable;
     private Dictionary<IntPtr, Vector2>? _dragBefore;
     private readonly LayoutHistory _layoutHistory = new();
+    private float? _alignGuideX;
+    private float? _alignGuideY;
     private HashSet<WindowItem>? _dragCluster;
     private Point _tileDownMouse;
     private int _drillOnClick = -1;
@@ -132,7 +134,15 @@ internal sealed partial class OverlayForm : Form
         // The window that just became foreground (including after a virtual-desktop switch) is
         // visible and rendering right now. Captures are paused while hidden, so refresh its
         // per-desktop snapshot while we can; Chromium apps often stop drawing when occluded.
-        if (_captures != null)
+        // Fullscreen games/exclusive apps are skipped so the snapshot helper does not disturb them.
+        bool fullscreenApp = IsFullscreenAppWindow(root);
+        if (fullscreenApp)
+        {
+            _focusTimer.Stop();
+            _focusHwnd = IntPtr.Zero;
+            _focusSnapshotKey = "";
+        }
+        else if (_captures != null)
         {
             _focusHwnd = root;
             _focusSnapshotKey = WindowScanner.SnapshotKeyForWindow(root);
@@ -518,6 +528,7 @@ internal sealed partial class OverlayForm : Form
     private float _captureT;
     private float _warmup;
     private HashSet<IntPtr> _lastScanHwnds = new();
+    private bool _pauseCapturesForFullscreen;
 
     private List<WindowItem> _allWindows = new();
 
@@ -1336,13 +1347,21 @@ internal sealed partial class OverlayForm : Form
         {
             _captures ??= new CaptureManager(_renderer.D3DDevice, _renderer.D3DContext, _renderer.D2D);
             _captures.Sync(_allWindows);
-            _captures.RefreshAll();
-            _captures.ResetHeal();
             ApplyPreviewScale();
             SyncWallpaper();
-
-            _captures.Update();
-            _captures.Update();
+            if (_pauseCapturesForFullscreen)
+            {
+                // A fullscreen game/exclusive app was foreground when the overlay opened; show
+                // snapshot/icon previews instead of streaming all windows live.
+                _captures.PauseAll();
+            }
+            else
+            {
+                _captures.RefreshAll();
+                _captures.ResetHeal();
+                _captures.Update();
+                _captures.Update();
+            }
         }
 
         Show();
@@ -1356,7 +1375,7 @@ internal sealed partial class OverlayForm : Form
         // The live Wallpaper Engine capture session is full-screen and costs ~50-110ms to restart.
         // The static backdrop is already up from SyncWallpaper, so restart the live one after the
         // canvas is visible and the previous app has yielded the GPU instead of blocking the open.
-        _captures?.ResumeWallpaper();
+        if (!_pauseCapturesForFullscreen) _captures?.ResumeWallpaper();
 
         NativeMethods.ClipCursor(IntPtr.Zero);
 
@@ -1384,6 +1403,23 @@ internal sealed partial class OverlayForm : Form
 
         if (gotTimeout)
             NativeMethods.SystemParametersInfoSet(NativeMethods.SPI_SETFOREGROUNDLOCKTIMEOUT, 0, (IntPtr)prevTimeout, 0);
+    }
+
+    /// <summary>True when the window is a monitor-covering non-shell app (fullscreen game,
+    /// exclusive fullscreen or borderless fullscreen video/app).</summary>
+    private static bool IsFullscreenAppWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        try
+        {
+            NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == Environment.ProcessId) return false;
+            string cls = NativeMethods.WindowClass(hwnd);
+            if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "MultitaskingViewFrame")
+                return false;
+            return IsFullscreenWindow(hwnd);
+        }
+        catch { return false; }
     }
 
     private static bool IsFullscreenWindow(IntPtr hwnd)
@@ -1702,6 +1738,7 @@ internal sealed partial class OverlayForm : Form
         _commitTargetHwnd = IntPtr.Zero;
         _bookmarkTargetHwnd = IntPtr.Zero;
         _hoverBookmarkSlot = -1;
+        _pauseCapturesForFullscreen = false;
         _draw.Active = false;
         _drawing = null;
         _erasing = false;
@@ -1757,6 +1794,7 @@ internal sealed partial class OverlayForm : Form
             IntPtr fgRoot = fg != IntPtr.Zero ? NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT) : IntPtr.Zero;
             _spawnOpen = fgRoot == IntPtr.Zero ||
                 !_items.Any(it => it.Hwnd == fgRoot || it.StackHwnds.Contains(fgRoot));
+            _pauseCapturesForFullscreen = IsFullscreenAppWindow(fgRoot != IntPtr.Zero ? fgRoot : fg);
 
             _quickIndex = (shift && _items.Count > 1) ? _items.Count - 1 : 0;
             ShowCanvas();
@@ -2398,7 +2436,14 @@ internal sealed partial class OverlayForm : Form
 
             if (_warmup > 0f) _warmup -= dt;
             _captureT += dt;
-            bool batterySaver = AppTheme.BatterySaver && IsOnBattery();
+            bool batterySaver = AppTheme.BatterySaver || (AppTheme.BatterySaverAuto && IsOnBattery());
+            if (_renderer != null)
+            {
+                _renderer.BatterySaverActive = batterySaver;
+                _renderer.AlignmentGuideX = _alignGuideX;
+                _renderer.AlignmentGuideY = _alignGuideY;
+            }
+            bool capturesPaused = batterySaver || _pauseCapturesForFullscreen;
             float captureFps = batterySaver ? 10f : 30f;
             if (_committing)
             {
@@ -2406,13 +2451,13 @@ internal sealed partial class OverlayForm : Form
             }
             else if (_camera.IsAnimating)
             {
-                if (_warmup > 0f && !batterySaver) _captures?.UpdateStaggered(2);
+                if (_warmup > 0f && !capturesPaused) _captures?.UpdateStaggered(2);
             }
-            else if (_captureT >= 1f / captureFps)
+            else if (!capturesPaused && _captureT >= 1f / captureFps)
             {
                 // Live previews at 30 fps while the camera is idle: halves capture texture
                 // copies and GPU readback with no visible loss for static windows. Battery saver
-                // cuts this to 10 fps while on battery.
+                // cuts this to 10 fps. Fullscreen games/exclusive apps pause live captures.
                 _captureT = 0f;
                 _captures?.Update();
             }
@@ -2442,7 +2487,7 @@ internal sealed partial class OverlayForm : Form
                 connFrom = _items[_connectFromIdx].WorldCenter;
                 connTo = _camera.ScreenToWorld(new Vector2(_lastMouse.X, _lastMouse.Y));
             }
-            _renderer.Render(_camera, _items, _selected, _bitmapProvider!, commitFade, openFade,
+            _renderer!.Render(_camera, _items, _selected, _bitmapProvider!, commitFade, openFade,
                 _captures?.WallpaperBitmap, _hoverIndex, _hoverClose, dt,
                 drilled ? null : _pins, _hoverPin, _hoverPinClose, _editingPin?.Id, _resizing?.Id, _draw,
                 drilled ? -1 : _snapTarget,
@@ -2589,6 +2634,77 @@ internal sealed partial class OverlayForm : Form
         _lastMoveTicks = _clock.ElapsedTicks;
     }
 
+    private Vector2 SnapWithAlignmentGuides(WindowItem moved, Vector2 desired)
+    {
+        Vector2 snapped = LayoutOps.Snap(desired);
+        _alignGuideX = null;
+        _alignGuideY = null;
+        float threshold = 10f / MathF.Max(_camera.Zoom, 0.1f);
+        float w = moved.WorldSize.X, h = moved.WorldSize.Y;
+        float[] movedXs = { desired.X, desired.X + w * 0.5f, desired.X + w };
+        float[] movedYs = { desired.Y, desired.Y + h * 0.5f, desired.Y + h };
+        float bestDx = float.MaxValue, bestDy = float.MaxValue;
+        float bestX = 0f, bestY = 0f;
+        bool foundX = false, foundY = false;
+
+        foreach (var other in _items)
+        {
+            if (other.IsOtherDesktop || ReferenceEquals(other, moved)) continue;
+            float ow = other.WorldSize.X, oh = other.WorldSize.Y;
+            float[] otherXs = { other.WorldPos.X, other.WorldPos.X + ow * 0.5f, other.WorldPos.X + ow };
+            float[] otherYs = { other.WorldPos.Y, other.WorldPos.Y + oh * 0.5f, other.WorldPos.Y + oh };
+            foreach (float mx in movedXs)
+                foreach (float ox in otherXs)
+                {
+                    float d = ox - mx;
+                    if (MathF.Abs(d) < MathF.Abs(bestDx)) { bestDx = d; bestX = ox; foundX = true; }
+                }
+            foreach (float my in movedYs)
+                foreach (float oy in otherYs)
+                {
+                    float d = oy - my;
+                    if (MathF.Abs(d) < MathF.Abs(bestDy)) { bestDy = d; bestY = oy; foundY = true; }
+                }
+        }
+
+        if (foundX && MathF.Abs(bestDx) <= threshold)
+        {
+            snapped.X = desired.X + bestDx;
+            _alignGuideX = bestX;
+        }
+        if (foundY && MathF.Abs(bestDy) <= threshold)
+        {
+            snapped.Y = desired.Y + bestDy;
+            _alignGuideY = bestY;
+        }
+        return snapped;
+    }
+
+    private int FindSwapTarget(WindowItem moved)
+    {
+        int best = -1;
+        float bestScore = 0f;
+        float movedArea = MathF.Max(1f, moved.WorldSize.X * moved.WorldSize.Y);
+        Vector2 center = moved.WorldCenter;
+        for (int i = 0; i < _items.Count; i++)
+        {
+            WindowItem other = _items[i];
+            if (other.IsOtherDesktop || ReferenceEquals(other, moved)) continue;
+            float ox = MathF.Max(0f, MathF.Min(moved.WorldPos.X + moved.WorldSize.X, other.WorldPos.X + other.WorldSize.X) -
+                                      MathF.Max(moved.WorldPos.X, other.WorldPos.X));
+            float oy = MathF.Max(0f, MathF.Min(moved.WorldPos.Y + moved.WorldSize.Y, other.WorldPos.Y + other.WorldSize.Y) -
+                                      MathF.Max(moved.WorldPos.Y, other.WorldPos.Y));
+            float overlap = ox * oy;
+            float otherArea = MathF.Max(1f, other.WorldSize.X * other.WorldSize.Y);
+            float frac = overlap / MathF.Min(movedArea, otherArea);
+            bool centerInside = other.ContainsWorldPoint(center);
+            if (!centerInside && frac < 0.45f) continue;
+            float score = frac + (centerInside ? 1f : 0f);
+            if (score > bestScore) { bestScore = score; best = i; }
+        }
+        return best;
+    }
+
     private void BeginTileDrag(int hit, bool shift, bool clickable, bool middle, Point at)
     {
         _tileDrag = hit;
@@ -2671,6 +2787,8 @@ internal sealed partial class OverlayForm : Form
             bool gridSnap = (ModifierKeys & Keys.Control) != 0;
             if (_dragCluster != null)
             {
+                _alignGuideX = null;
+                _alignGuideY = null;
                 if (gridSnap)
                 {
                     WindowItem anchor = _dragCluster.First();
@@ -2683,7 +2801,14 @@ internal sealed partial class OverlayForm : Form
             {
                 WindowItem moved = _items[_tileDrag];
                 Vector2 desired = moved.WorldPos + worldDelta;
-                moved.WorldPos = gridSnap ? LayoutOps.Snap(desired) : desired;
+                if (gridSnap)
+                    moved.WorldPos = SnapWithAlignmentGuides(moved, desired);
+                else
+                {
+                    moved.WorldPos = desired;
+                    _alignGuideX = null;
+                    _alignGuideY = null;
+                }
                 Remember(moved);
                 UpdateSnapTarget();
             }
@@ -2764,6 +2889,8 @@ internal sealed partial class OverlayForm : Form
 
         if (_tileDrag >= 0)
         {
+            _alignGuideX = null;
+            _alignGuideY = null;
             // A plain left click starts a tile drag immediately so moving the mouse can arrange
             // tiles. If the mouse never crossed the drag threshold, treat it as a normal click.
             if (_tileDragClickable && !_tileDragMoved)
@@ -2814,7 +2941,34 @@ internal sealed partial class OverlayForm : Form
                 return;
             }
 
-            if (_dragCluster != null)
+            bool swapped = false;
+            if (_dragCluster == null && _tileDrag < _items.Count)
+            {
+                int swapIdx = FindSwapTarget(_items[_tileDrag]);
+                if (swapIdx >= 0)
+                {
+                    WindowItem moved = _items[_tileDrag];
+                    WindowItem other = _items[swapIdx];
+                    Vector2 movedFrom = moved.WorldPos, otherFrom = other.WorldPos;
+                    // Tentatively swap positions and resolve against everything else so different
+                    // tile sizes cannot introduce an overlap with a neighbor.
+                    moved.WorldPos = otherFrom;
+                    other.WorldPos = movedFrom;
+                    moved.WorldPos = Collision.Resolve(moved.WorldPos, moved.WorldSize, Obstacles(moved), 12f);
+                    other.WorldPos = Collision.Resolve(other.WorldPos, other.WorldSize, Obstacles(other), 12f);
+                    Vector2 movedTo = moved.WorldPos, otherTo = other.WorldPos;
+                    moved.WorldPos = movedFrom;
+                    other.WorldPos = otherFrom;
+                    moved.SlideTarget = movedTo;
+                    moved.Sliding = (movedTo - movedFrom).LengthSquared() > 0.5f;
+                    other.SlideTarget = otherTo;
+                    other.Sliding = (otherTo - otherFrom).LengthSquared() > 0.5f;
+                    swapped = true;
+                    Log.Write($"tile-swap: '{moved.Title}' <-> '{other.Title}'");
+                }
+            }
+
+            if (!swapped && _dragCluster != null)
             {
                 // Resolve the whole cluster as one rigid body so a Shift-dragged group cannot be
                 // left overlapping non-cluster tiles or pins on release.
@@ -2832,7 +2986,7 @@ internal sealed partial class OverlayForm : Form
                         m.Sliding = true;
                     }
             }
-            else if (_tileDrag < _items.Count)
+            else if (!swapped && _tileDrag < _items.Count)
             {
                 var moved = _items[_tileDrag];
                 Vector2 resolved = Collision.Resolve(moved.WorldPos, moved.WorldSize, Obstacles(moved), 12f);

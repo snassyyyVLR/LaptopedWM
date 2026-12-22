@@ -255,6 +255,9 @@ internal sealed class Renderer : IDisposable
     }
 
     public Func<WindowItem, ID2D1Bitmap?>? IconProvider;
+    public bool BatterySaverActive { get; set; }
+    public float? AlignmentGuideX { get; set; }
+    public float? AlignmentGuideY { get; set; }
 
     public Func<WindowItem, ID2D1Bitmap?>? SnapshotProvider;
 
@@ -454,6 +457,7 @@ internal sealed class Renderer : IDisposable
             DrawPinsWorld(camera, pins, editingPinId, resizePinId, CaretOn(), otherOpacity);
 
         _d2d.Transform = Matrix3x2.Identity;
+        DrawAlignmentGuides(camera, (1f - commitFade) * globalOpacity);
         if (workspaces != null && workspaces.Count > 0)
             DrawWorkspaceLabels(camera, workspaces, items, ghosts, (1f - commitFade) * globalOpacity);
         DrawDesktopLabels(camera, items, (1f - commitFade) * globalOpacity);
@@ -461,6 +465,7 @@ internal sealed class Renderer : IDisposable
         if (pins != null && pins.Count > 0)
             DrawPinChrome(camera, pins, hoverPinIndex, hoverPinClose, (1f - commitFade) * globalOpacity);
         DrawOverlayText(items, selectedIndex, (1f - commitFade) * globalOpacity);
+        DrawBatterySaverIndicator((1f - commitFade) * globalOpacity);
         DrawBookmarkBar(bookmarkCards, items, bitmapProvider, hoverBookmarkSlot, (1f - commitFade) * globalOpacity);
         DrawArrow((1f - commitFade) * globalOpacity);
         if (draw != null) DrawToolbar(draw, (1f - commitFade) * globalOpacity);
@@ -1399,6 +1404,41 @@ internal sealed class Renderer : IDisposable
         _border.Opacity = 1f;
         _borderSel.Opacity = 1f;
         _glow.Opacity = 1f;
+    }
+
+    private void DrawAlignmentGuides(Camera cam, float opacity)
+    {
+        if (opacity <= 0.01f || (!AlignmentGuideX.HasValue && !AlignmentGuideY.HasValue)) return;
+        SetDyn(Theme.Rgb(255, 196, 84), 0.9f * opacity);
+        if (AlignmentGuideX.HasValue)
+        {
+            float sx = cam.WorldToScreen(new Vector2(AlignmentGuideX.Value, 0f)).X;
+            _d2d.DrawLine(new Vector2(sx, 0f), new Vector2(sx, _height), _dyn, 1.2f);
+        }
+        if (AlignmentGuideY.HasValue)
+        {
+            float sy = cam.WorldToScreen(new Vector2(0f, AlignmentGuideY.Value)).Y;
+            _d2d.DrawLine(new Vector2(0f, sy), new Vector2(_width, sy), _dyn, 1.2f);
+        }
+    }
+
+    private void DrawBatterySaverIndicator(float opacity)
+    {
+        if (!BatterySaverActive || opacity <= 0.01f) return;
+        const string text = "Battery saver Active";
+        using var layout = _dwrite.CreateTextLayout(text, _titleFormat, 4000f, 200f);
+        var mt = layout.Metrics;
+        float padX = 10f, padY = 4f;
+        float w = mt.Width + padX * 2f, h = mt.Height + padY * 2f;
+        var pill = new Rect(22f, _safeTop + 8f, w, h);
+        var rr = new RoundedRectangle { Rect = pill, RadiusX = h * 0.5f, RadiusY = h * 0.5f };
+        SetDyn(Theme.Rgb(26, 29, 36), 0.92f * opacity);
+        _d2d.FillRoundedRectangle(rr, _dyn);
+        SetDyn(Theme.Rgb(255, 196, 84), 0.95f * opacity);
+        _d2d.DrawRoundedRectangle(rr, _dyn, 1.2f);
+        _text.Opacity = opacity;
+        _d2d.DrawText(text, _titleFormat, pill, _text, DrawTextOptions.None);
+        _text.Opacity = 1f;
     }
 
     private void DrawOverlayText(IReadOnlyList<WindowItem> items, int selectedIndex, float opacity)

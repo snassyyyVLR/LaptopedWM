@@ -103,6 +103,7 @@ public class ShortcutResolverTests
         theme.PreviewDownscaleThreshold = 12;
         theme.PreviewDownscalePercent = 40;
         theme.BatterySaver = true;
+        theme.BatterySaverAuto = false;
 
         string json = System.Text.Json.JsonSerializer.Serialize(theme);
         var back = System.Text.Json.JsonSerializer.Deserialize<Theme>(json)!;
@@ -115,6 +116,7 @@ public class ShortcutResolverTests
         Assert.Equal(12, back.PreviewDownscaleThreshold);
         Assert.Equal(40, back.PreviewDownscalePercent);
         Assert.True(back.BatterySaver);
+        Assert.False(back.BatterySaverAuto);
         Assert.Equal((int)Keys.D1, back.GetShortcut("bookmark_jump_1").Key);
     }
 

@@ -66,6 +66,7 @@ internal sealed class Theme
     public int PreviewDownscaleThreshold { get; set; } = 8;
     public int PreviewDownscalePercent { get; set; } = 50;
     public bool BatterySaver { get; set; } = false;
+    public bool BatterySaverAuto { get; set; } = true;
 
     public bool UseWallpaper { get; set; } = false;
     public bool ShowDesktopIcons { get; set; } = false;
@@ -182,6 +183,7 @@ internal sealed class Theme
         PreviewDownscaleThreshold = PreviewDownscaleThreshold,
         PreviewDownscalePercent = PreviewDownscalePercent,
         BatterySaver = BatterySaver,
+        BatterySaverAuto = BatterySaverAuto,
         UseWallpaper = UseWallpaper,
         ShowDesktopIcons = ShowDesktopIcons,
         BlurAmount = BlurAmount,

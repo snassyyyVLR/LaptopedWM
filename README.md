@@ -24,8 +24,9 @@ previews, then switch, stack, arrange, annotate, and snap them however you want.
 - **Configurable shortcuts.** Rebind every in-canvas shortcut (overview, home, zoom, bookmarks, screenshot, etc.) in Settings → Hotkeys.
 - **driftwm-inspired view navigation.** Home/overview toggles, bookmark bar + bookmarks 1–4,
   directional focus, and trackpad pinch/swipe gestures.
-- **Adaptive preview quality.** Optionally downscale live previews once more than a configurable
-  number of apps are open (Settings → Customize → Performance).
+- **Adaptive preview quality.** Downscale live previews above a configurable app count, optional
+  battery saver (manual or automatic on battery) with a top-left "Battery saver Active" badge,
+  and automatic capture pause while a fullscreen game/exclusive app was active.
 - **Other virtual desktops on the canvas.** Windows on other virtual desktops appear in labelled
   groups to the right of the current canvas; select one and press Enter to switch desktop and
   activate it.
@@ -138,11 +139,12 @@ The legacy alternate keys (`Home`, `M`, `Z`, numpad `+`/`-`/`0`/digits) keep wor
 the primary binding is still at its default.
 
 **Mouse:** drag a tile to move it; on release it settles into the nearest free spot so tiles do
-not overlap. Hold `Ctrl` while dragging to snap the tile to the 40-unit grid. Hold `Shift` while
-dragging to move a connected cluster together (`Alt+drag` and `middle-drag` still work too).
-Right-click a tile for **Snap to grid**, or right-click empty canvas for **Snap all tiles to
-grid**. `Ctrl+Z` undoes a move and `Ctrl+Y` / `Ctrl+Shift+Z` redoes it. Click a tile to switch to
-it. Drag empty canvas to pan.
+not overlap. Drop it squarely onto another tile to swap their positions. Hold `Ctrl` while
+dragging to snap to the 40-unit grid and to show/use alignment guides against other tiles' edges
+and centers. Hold `Shift` while dragging to move a connected cluster together (`Alt+drag` and
+`middle-drag` still work too). Right-click a tile for **Snap to grid**, or right-click empty
+canvas for **Snap all tiles to grid**. `Ctrl+Z` undoes a move and `Ctrl+Y` / `Ctrl+Shift+Z`
+redoes it. Click a tile to switch to it. Drag empty canvas to pan.
 
 | Key | Action |
 | --- | --- |
@@ -183,7 +185,10 @@ it. Drag empty canvas to pan.
 - Downscale previews when many apps are open (on by default)
 - Downscale above N apps (2–30, default 8)
 - Preview scale (25–100%, default 50%)
-- Battery saver (slower previews) — opt-in; cuts live captures to 10 fps while running on battery
+- Battery saver (10 fps previews) — manual on/off; shows **Battery saver Active** at the top-left
+  of the overlay while active
+- Enable battery saver automatically on battery — opt-in auto mode (on by default); activates
+  battery saver whenever Windows reports battery power
 
 **Settings → Customize → System** also has **Create desktop shortcut**, which creates (or
 refreshes) `LaptopedWM.lnk` on your Desktop.
@@ -205,8 +210,13 @@ Right-click the LaptopedWM tray icon:
   tray/input hooks stay resident.
 - While open, redraw is capped at ~60 fps even on 120/144 Hz displays, and idle live-window
   captures refresh at 30 fps instead of 60 fps.
-- With **Battery saver** enabled, live captures drop to 10 fps while Windows reports the laptop
-  is running on battery; plugging in restores 30 fps automatically.
+- Battery saver cuts live captures to 10 fps and displays **Battery saver Active** at the top-left
+  of the overlay; it is active when manually enabled, or when the automatic-on-battery toggle is
+  on and Windows reports battery power.
+- If the foreground window when the overlay opens is a monitor-covering non-shell app (fullscreen
+  game, exclusive fullscreen or borderless fullscreen video), live captures are paused for that
+  overlay session — snapshot/icon previews are shown instead, and no background focus snapshot is
+  taken for fullscreen apps.
 - When preview downscaling is enabled, captures above the app-count threshold render into
   smaller GPU textures (the latest full-resolution capture frame is still used for black-frame
   detection), reducing preview memory and bandwidth at the cost of some sharpness.

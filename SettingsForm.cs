@@ -245,18 +245,19 @@ internal sealed class SettingsForm : Form, IMessageFilter
         Toggle("Downscale previews (many apps)", () => _theme.DownscalePreviews, v => _theme.DownscalePreviews = v, ref y);
         Slider("Downscale above N apps", 2, 30, () => _theme.PreviewDownscaleThreshold, v => _theme.PreviewDownscaleThreshold = v, ref y);
         Slider("Preview scale (%)", 25, 100, () => _theme.PreviewDownscalePercent, v => _theme.PreviewDownscalePercent = v, ref y);
-        Toggle("Battery saver (slower previews)", () => _theme.BatterySaver, v => _theme.BatterySaver = v, ref y);
+        Toggle("Battery saver (10 fps previews)", () => _theme.BatterySaver, v => _theme.BatterySaver = v, ref y);
+        Toggle("Auto-enable battery saver on battery", () => _theme.BatterySaverAuto, v => _theme.BatterySaverAuto = v, ref y);
         _content.Controls.Add(new Label
         {
-            Text = "Previews are captured at a lower resolution while more than N apps are open. Battery saver cuts live capture to 10 fps while on battery.",
+            Text = "Previews are captured at a lower resolution above N apps. Battery saver cuts live capture to 10 fps; the auto toggle enables it whenever the laptop runs on battery.",
             Left = 22,
             Top = y - 6,
             Width = Cw,
-            Height = 30,
+            Height = 46,
             ForeColor = ModernUI.SubText,
             Font = new Font("Segoe UI", 8f),
         });
-        y += 30;
+        y += 46;
 
         Section("Layout", ref y);
         Toggle("Drag-to-tile windows", () => _theme.DragToTile, v => _theme.DragToTile = v, ref y, beta: true);
@@ -462,6 +463,7 @@ internal sealed class SettingsForm : Form, IMessageFilter
         _theme.PreviewDownscaleThreshold = d.PreviewDownscaleThreshold;
         _theme.PreviewDownscalePercent = d.PreviewDownscalePercent;
         _theme.BatterySaver = d.BatterySaver;
+        _theme.BatterySaverAuto = d.BatterySaverAuto;
         _theme.ResetShortcuts();
         Emit();
         Build();
