@@ -15,7 +15,9 @@ previews, then switch, stack, arrange, annotate, and snap them however you want.
 - **Real MRU ordering.** Alt+Tab cycles through open windows in real most-recently-used order.
 - **Seamless switching.** The chosen preview fades away smoothly into the real window.
 - **App stacks and drill-down.** Windows of the same app form a tile; click the tile to unfold its windows.
-- **Pinboard mode.** Paste any image or stickies from the clipboard onto the canvas.
+- **Pinboard mode.** Paste any image or stickies from the clipboard onto the canvas; each pinned
+  note/image belongs to the virtual desktop it was created on.
+- **Canvas widgets (opt-in).** Clock & battery, now-playing media controls, checklists, and quick-launch lists (with real app icons) on the canvas. Content scales as you resize, drag to move, resize from the bottom-right grip (the cursor changes to a resize arrow); saved per desktop.
 - **Paint mode.** Draw freely on the canvas.
 - **Live editing.** Edit colors, grid, tile style, glow, animations, background, wallpaper, etc.
 - **Drag to tile (beta).** With **Drag-to-tile windows** enabled in Settings, drop one window's
@@ -192,6 +194,25 @@ redoes it. Click a tile to switch to it. Drag empty canvas to pan.
 
 **Settings → Customize → System** also has **Create desktop shortcut**, which creates (or
 refreshes) `LaptopedWM.lnk` on your Desktop.
+
+### Canvas widgets
+
+Widgets are off by default. Enable **Settings → Customize → Layout → Enable canvas widgets
+(opt-in)**, then right-click an empty spot on the canvas and choose **Add widget**.
+
+- **Clock & battery** — live clock, date, and battery percentage with a charge bar.
+- **Media** — now-playing title/artist from the Windows media session, with previous /
+  play-pause / next buttons.
+- **Checklist** — click a row to tick it off; right-click the widget to edit items (`[x] text`
+  for done items) or clear completed ones.
+- **Quick launch** — click a row to launch that app; right-click to add the selected tile's app,
+  browse for an app/shortcut, or clear the list.
+
+Drag a widget's header (or body) to move it, drag the bottom-right corner grip to resize it —
+the content scales live with the widget — and use the top-right × to remove it. The cursor changes
+to a resize arrow over the grip. Widgets and pinned notes/images are saved per virtual desktop in
+`%APPDATA%\LaptopedWM\widgets.json` and `pins.json`. Right-click a widget for **Lock in place**
+and **Reset size**.
 
 ### Tray menu
 

@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
 using LaptopedWM.Core;
 using Vortice.Direct2D1;
 using Vortice.Direct3D;
@@ -50,6 +51,8 @@ internal sealed class Renderer : IDisposable
     private IDWriteTextFormat _noteFormat = null!;
 
     private readonly Dictionary<string, ID2D1Bitmap> _pinImages = new();
+    private readonly Dictionary<string, ID2D1Bitmap?> _pathIcons = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, IDWriteTextFormat> _widgetFormats = new();
 
     public const int ToolButtonCount = 8;
     private const float BtnSize = 46f, BtnGap = 9f;
@@ -391,7 +394,8 @@ internal sealed class Renderer : IDisposable
         IReadOnlyList<Workspace>? workspaces = null,
         Vector2? connectFrom = null, Vector2? connectTo = null, float tintFade = 1f,
         IReadOnlyList<GhostTile>? ghosts = null, IReadOnlyList<BookmarkCard>? bookmarkCards = null,
-        int hoverBookmarkSlot = -1)
+        int hoverBookmarkSlot = -1, IReadOnlyList<Widget>? widgets = null, int hoverWidgetIndex = -1,
+        MediaWidgetService? media = null)
     {
         StepHoverSprings(items, hoverIndex, commitFade, dt);
         if (draw != null) StepButtonSprings(draw, dt);
@@ -452,6 +456,9 @@ internal sealed class Renderer : IDisposable
             SetDyn(Theme.Rgb(150, 160, 178), 0.85f * globalOpacity);
             _d2d.DrawLine(connectFrom.Value, connectTo.Value, _dyn, 3f / MathF.Max(camera.Zoom, 0.01f), _roundStroke);
         }
+
+        if (widgets != null && widgets.Count > 0)
+            DrawWidgetsWorld(camera, widgets, hoverWidgetIndex, otherOpacity, media);
 
         if (pins != null && pins.Count > 0)
             DrawPinsWorld(camera, pins, editingPinId, resizePinId, CaretOn(), otherOpacity);
@@ -738,6 +745,353 @@ internal sealed class Renderer : IDisposable
         catch (Exception ex) { Core.Log.Ex("GetPinImage", ex); return null; }
     }
 
+    private IDWriteTextFormat WidgetFormat(string role, float size)
+    {
+        int key = (int)MathF.Round(MathF.Max(5f, size) * 2f);
+        string cacheKey = role + ":" + key;
+        if (_widgetFormats.TryGetValue(cacheKey, out var cached)) return cached;
+        float pt = key / 2f;
+        IDWriteTextFormat fmt = role switch
+        {
+            "time" => _dwrite.CreateTextFormat("Segoe UI", null, FontWeight.SemiBold, FontStyle.Normal,
+                FontStretch.Normal, pt, "en-us"),
+            "mediaTitle" => _dwrite.CreateTextFormat("Segoe UI", null, FontWeight.SemiBold, FontStyle.Normal,
+                FontStretch.Normal, pt, "en-us"),
+            "badge" => _dwrite.CreateTextFormat("Segoe UI", null, FontWeight.Bold, FontStyle.Normal,
+                FontStretch.Normal, pt, "en-us"),
+            "title" => _dwrite.CreateTextFormat("Segoe UI", null, FontWeight.SemiBold, FontStyle.Normal,
+                FontStretch.Normal, pt, "en-us"),
+            _ => _dwrite.CreateTextFormat("Segoe UI", null, FontWeight.Normal, FontStyle.Normal,
+                FontStretch.Normal, pt, "en-us"),
+        };
+        switch (role)
+        {
+            case "title":
+            case "text":
+                fmt.TextAlignment = TextAlignment.Leading;
+                fmt.ParagraphAlignment = ParagraphAlignment.Center;
+                fmt.WordWrapping = WordWrapping.NoWrap;
+                break;
+            case "mediaTitle":
+            case "badge":
+            case "button":
+                fmt.TextAlignment = TextAlignment.Center;
+                fmt.ParagraphAlignment = ParagraphAlignment.Center;
+                fmt.WordWrapping = WordWrapping.NoWrap;
+                break;
+            default: // time, hint
+                fmt.TextAlignment = TextAlignment.Center;
+                fmt.ParagraphAlignment = ParagraphAlignment.Near;
+                fmt.WordWrapping = WordWrapping.NoWrap;
+                break;
+        }
+        _widgetFormats[cacheKey] = fmt;
+        return fmt;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ShFileInfo
+    {
+        public IntPtr hIcon;
+        public int iIcon;
+        public uint dwAttributes;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szDisplayName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)] public string szTypeName;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SHGetFileInfo(string pszPath, uint dwFileAttributes, ref ShFileInfo psfi, uint cbFileInfo, uint uFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
+    private ID2D1Bitmap? GetPathIcon(string path)
+    {
+        if (_pathIcons.TryGetValue(path, out var cached)) return cached;
+        ID2D1Bitmap? result = null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+            {
+                var info = new ShFileInfo();
+                IntPtr ok = SHGetFileInfo(path, 0, ref info, (uint)Marshal.SizeOf<ShFileInfo>(), 0x100);
+                if (ok != IntPtr.Zero && info.hIcon != IntPtr.Zero)
+                {
+                    try
+                    {
+                        using var icon = System.Drawing.Icon.FromHandle(info.hIcon);
+                        using var bmp = icon.ToBitmap();
+                        var rect = new System.Drawing.Rectangle(0, 0, bmp.Width, bmp.Height);
+                        var data = bmp.LockBits(rect, System.Drawing.Imaging.ImageLockMode.ReadOnly,
+                            System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                        try
+                        {
+                            var props = new BitmapProperties1(
+                                new PixelFormat(Format.B8G8R8A8_UNorm, DcAlphaMode.Premultiplied), 96f, 96f, BitmapOptions.None);
+                            result = _d2d.CreateBitmap(new SizeI(bmp.Width, bmp.Height), data.Scan0, (uint)data.Stride, props);
+                        }
+                        finally { bmp.UnlockBits(data); }
+                    }
+                    finally { DestroyIcon(info.hIcon); }
+                }
+            }
+        }
+        catch (Exception ex) { Core.Log.Ex("GetPathIcon", ex); result = null; }
+        _pathIcons[path] = result;
+        return result;
+    }
+
+    private void DrawWidgetsWorld(Camera cam, IReadOnlyList<Widget> widgets, int hoverWidgetIndex,
+        float opacity, MediaWidgetService? media)
+    {
+        if (opacity <= 0.01f) return;
+        for (int i = 0; i < widgets.Count; i++)
+        {
+            Widget w = widgets[i];
+            float s = WidgetLayout.Scale(w);
+            float pad = WidgetLayout.PaddingFor(w);
+            float headerH = WidgetLayout.HeaderHeightFor(w);
+            var rect = new Rect(w.X, w.Y, w.W, w.H);
+            float r = 14f * MathF.Max(0.75f, s);
+            var rr = new RoundedRectangle { Rect = rect, RadiusX = r, RadiusY = r };
+            bool hovered = i == hoverWidgetIndex;
+
+            SetDyn(Theme.Rgb(23, 25, 32), 0.94f * opacity);
+            _d2d.FillRoundedRectangle(rr, _dyn);
+            SetDyn(hovered ? Theme.Rgb(180, 192, 215) : Theme.Rgb(120, 130, 152), (hovered ? 0.95f : 0.5f) * opacity);
+            _d2d.DrawRoundedRectangle(rr, _dyn, (hovered ? 1.8f : 1.1f) * MathF.Max(0.8f, s));
+
+            string title = string.IsNullOrWhiteSpace(w.Title) ? WidgetLayout.DefaultTitle(w.Kind) : w.Title;
+            var (cp, cs) = WidgetLayout.CloseButton(w);
+            _text.Opacity = opacity;
+            _d2d.DrawText(title, WidgetFormat("title", 13f * s),
+                new Rect(w.X + pad, w.Y + 2f * s, MathF.Max(10f, cp.X - 4f * s - (w.X + pad)),
+                    MathF.Max(10f, headerH - 4f * s)), _text, DrawTextOptions.Clip);
+
+            // Close X.
+            _textDim.Opacity = opacity * 0.9f;
+            float xPad = cs.X * 0.24f;
+            float stroke = 1.5f * MathF.Max(0.8f, s);
+            _d2d.DrawLine(new Vector2(cp.X + xPad, cp.Y + xPad), new Vector2(cp.X + cs.X - xPad, cp.Y + cs.Y - xPad), _textDim, stroke);
+            _d2d.DrawLine(new Vector2(cp.X + cs.X - xPad, cp.Y + xPad), new Vector2(cp.X + xPad, cp.Y + cs.Y - xPad), _textDim, stroke);
+
+            // Resize grip in the bottom-right corner (generous hit area, see WidgetLayout.ResizeHandle).
+            var (gp, gs) = WidgetLayout.ResizeHandle(w);
+            _textDim.Opacity = opacity * (hovered ? 0.85f : 0.55f);
+            float margin = 4f * s;
+            float gStroke = 1.6f * MathF.Max(0.8f, s);
+            for (int k = 0; k < 3; k++)
+            {
+                float d = (5f + k * 5.5f) * s;
+                _d2d.DrawLine(new Vector2(gp.X + gs.X - margin, gp.Y + gs.Y - margin - d),
+                    new Vector2(gp.X + gs.X - margin - d, gp.Y + gs.Y - margin), _textDim, gStroke, _roundStroke);
+            }
+
+            switch (w.Kind)
+            {
+                case WidgetKind.ClockBattery: DrawClockBatteryWidget(w, opacity); break;
+                case WidgetKind.Media: DrawMediaWidget(w, opacity, media); break;
+                case WidgetKind.Checklist: DrawChecklistWidget(w, opacity); break;
+                case WidgetKind.QuickLaunch: DrawQuickLaunchWidget(w, opacity); break;
+            }
+        }
+        _text.Opacity = 1f;
+        _textDim.Opacity = 1f;
+    }
+
+    private void DrawClockBatteryWidget(Widget w, float opacity)
+    {
+        float s = WidgetLayout.Scale(w);
+        float pad = WidgetLayout.PaddingFor(w);
+        float headerH = WidgetLayout.HeaderHeightFor(w);
+        float bodyTop = w.Y + headerH;
+        var timeFmt = WidgetFormat("time", 22f * s);
+        var hintFmt = WidgetFormat("hint", 13f * s);
+
+        float barH = MathF.Max(5f * s, 8f * s);
+        float barY = w.Y + w.H - 22f * s - barH;
+        float statusY = barY - 24f * s;
+        float dateY = statusY - 22f * s;
+        float timeH = 34f * s;
+        float timeY = bodyTop + MathF.Max(0f, (dateY - bodyTop - timeH) * 0.45f);
+
+        _text.Opacity = opacity;
+        _d2d.DrawText(DateTime.Now.ToString("HH:mm:ss"), timeFmt,
+            new Rect(w.X + pad, timeY, MathF.Max(10f, w.W - 2f * pad), timeH), _text, DrawTextOptions.Clip);
+        _textDim.Opacity = opacity;
+        _d2d.DrawText(DateTime.Now.ToString("dddd, d MMMM"), hintFmt,
+            new Rect(w.X + pad, dateY, MathF.Max(10f, w.W - 2f * pad), 20f * s), _textDim, DrawTextOptions.Clip);
+
+        try
+        {
+            var ps = System.Windows.Forms.SystemInformation.PowerStatus;
+            float frac = ps.BatteryLifePercent;
+            string status;
+            if (ps.BatteryChargeStatus == System.Windows.Forms.BatteryChargeStatus.NoSystemBattery ||
+                float.IsNaN(frac) || frac < 0f || frac > 1f)
+            {
+                status = "No battery";
+            }
+            else
+            {
+                int pct = (int)MathF.Round(frac * 100f);
+                string state = ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online ? "plugged in" : "on battery";
+                status = $"Battery {pct}% · {state}";
+                float bx = w.X + pad * 2f;
+                float bw = MathF.Max(12f, w.W - pad * 4f);
+                float radius = barH * 0.5f;
+                var barBg = new RoundedRectangle { Rect = new Rect(bx, barY, bw, barH), RadiusX = radius, RadiusY = radius };
+                SetDyn(Theme.Rgb(52, 56, 68), opacity);
+                _d2d.FillRoundedRectangle(barBg, _dyn);
+                float fillW = MathF.Max(radius * 2f, bw * frac);
+                var barFill = new RoundedRectangle { Rect = new Rect(bx, barY, fillW, barH), RadiusX = radius, RadiusY = radius };
+                SetDyn(frac <= 0.2f ? Theme.Rgb(235, 95, 95) : Theme.Rgb(255, 196, 84), opacity);
+                _d2d.FillRoundedRectangle(barFill, _dyn);
+            }
+            _textDim.Opacity = opacity;
+            _d2d.DrawText(status, hintFmt,
+                new Rect(w.X + pad, statusY, MathF.Max(10f, w.W - 2f * pad), 20f * s), _textDim, DrawTextOptions.Clip);
+        }
+        catch { }
+    }
+
+    private void DrawMediaWidget(Widget w, float opacity, MediaWidgetService? media)
+    {
+        bool has = media?.HasSession == true;
+        float s = WidgetLayout.Scale(w);
+        float pad = WidgetLayout.PaddingFor(w);
+        float headerH = WidgetLayout.HeaderHeightFor(w);
+        float bodyTop = w.Y + headerH;
+        float btnH = 30f * s;
+        float btnTop = w.Y + w.H - btnH - 12f * s;
+
+        if (!has)
+        {
+            _textDim.Opacity = opacity;
+            float hintH = 22f * s;
+            float hintY = bodyTop + MathF.Max(0f, (btnTop - bodyTop - hintH) * 0.5f);
+            _d2d.DrawText("No media playing", WidgetFormat("hint", 13f * s),
+                new Rect(w.X + pad, hintY, MathF.Max(10f, w.W - 2f * pad), hintH), _textDim, DrawTextOptions.Clip);
+            return;
+        }
+
+        string title = media!.Title;
+        string artist = media.Artist;
+        string album = media.Album;
+        if (string.IsNullOrWhiteSpace(title)) title = "Unknown title";
+        float blockH = 44f * s;
+        float blockTop = bodyTop + MathF.Max(2f * s, (btnTop - bodyTop - blockH) * 0.35f);
+        _text.Opacity = opacity;
+        _d2d.DrawText(title, WidgetFormat("mediaTitle", 13f * s),
+            new Rect(w.X + pad, blockTop, MathF.Max(10f, w.W - 2f * pad), 24f * s), _text, DrawTextOptions.Clip);
+        _textDim.Opacity = opacity;
+        _d2d.DrawText(string.IsNullOrWhiteSpace(artist) ? album : artist, WidgetFormat("hint", 13f * s),
+            new Rect(w.X + pad, blockTop + 22f * s, MathF.Max(10f, w.W - 2f * pad), 20f * s), _textDim, DrawTextOptions.Clip);
+
+        string[] labels = { "<<", media.IsPlaying ? "Pause" : "Play", ">>" };
+        var btnFmt = WidgetFormat("button", 12f * s);
+        for (int i = 0; i < 3; i++)
+        {
+            var (pos, size) = WidgetLayout.MediaButton(w, i);
+            var btn = new RoundedRectangle { Rect = new Rect(pos.X, pos.Y, size.X, size.Y), RadiusX = 7f * s, RadiusY = 7f * s };
+            SetDyn(Theme.Rgb(42, 46, 58), opacity);
+            _d2d.FillRoundedRectangle(btn, _dyn);
+            SetDyn(Theme.Rgb(100, 110, 132), 0.8f * opacity);
+            _d2d.DrawRoundedRectangle(btn, _dyn, MathF.Max(0.8f, s));
+            _text.Opacity = opacity;
+            _d2d.DrawText(labels[i], btnFmt, new Rect(pos.X, pos.Y, size.X, size.Y), _text, DrawTextOptions.Clip);
+        }
+    }
+
+    private void DrawChecklistWidget(Widget w, float opacity)
+    {
+        float s = WidgetLayout.Scale(w);
+        float pad = WidgetLayout.PaddingFor(w);
+        float headerH = WidgetLayout.HeaderHeightFor(w);
+        int rows = Math.Min(w.Checklist.Count, WidgetLayout.ChecklistVisibleRows(w));
+        if (rows == 0)
+        {
+            _textDim.Opacity = opacity;
+            _d2d.DrawText("Right-click to edit checklist", WidgetFormat("hint", 13f * s),
+                new Rect(w.X + pad, w.Y + headerH + 10f * s, MathF.Max(10f, w.W - 2f * pad), 22f * s), _textDim, DrawTextOptions.Clip);
+            return;
+        }
+
+        var textFmt = WidgetFormat("text", 12.5f * s);
+        float boxSize = 15f * s;
+        for (int i = 0; i < rows; i++)
+        {
+            ChecklistEntry e = w.Checklist[i];
+            var (pos, size) = WidgetLayout.ChecklistRow(w, i);
+            float by = pos.Y + (size.Y - boxSize) * 0.5f;
+            var box = new RoundedRectangle { Rect = new Rect(pos.X, by, boxSize, boxSize), RadiusX = 3.5f * s, RadiusY = 3.5f * s };
+            SetDyn(Theme.Rgb(42, 46, 58), opacity);
+            _d2d.FillRoundedRectangle(box, _dyn);
+            SetDyn(Theme.Rgb(120, 132, 156), 0.85f * opacity);
+            _d2d.DrawRoundedRectangle(box, _dyn, 1.2f * MathF.Max(0.8f, s));
+            if (e.Done)
+            {
+                SetDyn(Theme.Rgb(130, 220, 155), opacity);
+                float cStroke = 2f * MathF.Max(0.8f, s);
+                _d2d.DrawLine(new Vector2(pos.X + boxSize * 0.22f, by + boxSize * 0.55f),
+                    new Vector2(pos.X + boxSize * 0.45f, by + boxSize * 0.80f), _dyn, cStroke);
+                _d2d.DrawLine(new Vector2(pos.X + boxSize * 0.45f, by + boxSize * 0.80f),
+                    new Vector2(pos.X + boxSize * 0.84f, by + boxSize * 0.20f), _dyn, cStroke);
+            }
+            _text.Opacity = opacity * (e.Done ? 0.55f : 1f);
+            _d2d.DrawText(e.Text, textFmt,
+                new Rect(pos.X + 22f * s, pos.Y, MathF.Max(10f, size.X - 24f * s), size.Y), _text, DrawTextOptions.Clip);
+        }
+        _text.Opacity = 1f;
+    }
+
+    private void DrawQuickLaunchWidget(Widget w, float opacity)
+    {
+        float s = WidgetLayout.Scale(w);
+        float pad = WidgetLayout.PaddingFor(w);
+        float headerH = WidgetLayout.HeaderHeightFor(w);
+        int rows = Math.Min(w.QuickLaunch.Count, WidgetLayout.QuickVisibleRows(w));
+        if (rows == 0)
+        {
+            _textDim.Opacity = opacity;
+            _d2d.DrawText("Right-click to add apps", WidgetFormat("hint", 13f * s),
+                new Rect(w.X + pad, w.Y + headerH + 10f * s, MathF.Max(10f, w.W - 2f * pad), 22f * s), _textDim, DrawTextOptions.Clip);
+            return;
+        }
+
+        var textFmt = WidgetFormat("text", 12.5f * s);
+        var badgeFmt = WidgetFormat("badge", 12f * s);
+        for (int i = 0; i < rows; i++)
+        {
+            string path = w.QuickLaunch[i];
+            string name = "";
+            try { name = Path.GetFileNameWithoutExtension(path); } catch { }
+            if (string.IsNullOrWhiteSpace(name)) name = path;
+            var (pos, size) = WidgetLayout.QuickRow(w, i);
+            float iconSize = MathF.Min(20f * s, MathF.Max(10f, size.Y - 4f * s));
+            float iy = pos.Y + (size.Y - iconSize) * 0.5f;
+            ID2D1Bitmap? icon = GetPathIcon(path);
+            if (icon != null)
+            {
+                var irect = new Rect(pos.X, iy, iconSize, iconSize);
+                var isize = icon.Size;
+                ((ID2D1RenderTarget)_d2d).DrawBitmap(icon, irect, opacity, BitmapInterpolationMode.Linear,
+                    new Rect(0f, 0f, isize.Width, isize.Height));
+            }
+            else
+            {
+                var fallback = new RoundedRectangle { Rect = new Rect(pos.X, iy, iconSize, iconSize), RadiusX = 5f * s, RadiusY = 5f * s };
+                SetDyn(Theme.Rgb(50, 56, 72), opacity);
+                _d2d.FillRoundedRectangle(fallback, _dyn);
+                _text.Opacity = opacity;
+                string initial = name.Length > 0 ? char.ToUpperInvariant(name[0]).ToString() : "?";
+                _d2d.DrawText(initial, badgeFmt, new Rect(pos.X, iy, iconSize, iconSize), _text, DrawTextOptions.Clip);
+            }
+            _text.Opacity = opacity;
+            _d2d.DrawText(name, textFmt,
+                new Rect(pos.X + iconSize + 8f * s, pos.Y, MathF.Max(10f, size.X - iconSize - 10f * s), size.Y), _text, DrawTextOptions.Clip);
+        }
+    }
     private void DrawPinsWorld(Camera cam, IReadOnlyList<Pin> pins, string? editingId, string? resizeId,
     bool caretOn, float opacity)
     {
@@ -1493,8 +1847,12 @@ internal sealed class Renderer : IDisposable
         _dyn?.Dispose();
         _toolGrab?.Dispose();
         _noteFormat?.Dispose();
+        foreach (var f in _widgetFormats.Values) f.Dispose();
+        _widgetFormats.Clear();
         foreach (var b in _pinImages.Values) b.Dispose();
         _pinImages.Clear();
+        foreach (var b in _pathIcons.Values) b?.Dispose();
+        _pathIcons.Clear();
         _target?.Dispose();
         _d2d?.Dispose();
         _d2dDevice?.Dispose();

@@ -2,7 +2,7 @@
 [Setup]
 AppId={{A7E3C1D2-5B64-4F0E-9C2A-1F0E6D9A4B21}
 AppName=LaptopedWM
-AppVersion=1.7.1
+AppVersion=1.7.2
 AppPublisher=Snassyyy
 DefaultDirName={autopf}\LaptopedWM
 DefaultGroupName=LaptopedWM

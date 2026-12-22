@@ -80,6 +80,7 @@ internal sealed partial class OverlayForm : Form
     private static readonly float[] DrawSizes = { 2f, 4f, 8f, 16f, 28f };
 
     private readonly List<Pin> _pins = PinStore.Load();
+    private readonly List<Pin> _visiblePins = new();
     private int _hoverPin = -1;
     private bool _hoverPinClose;
     private int _pinDrag = -1;
@@ -87,6 +88,17 @@ internal sealed partial class OverlayForm : Form
     private Vector2 _pinDragOffset;
     private Point _pinDownMouse;
     private Pin? _editingPin;
+
+    private readonly List<Widget> _widgets = WidgetStore.Load();
+    private readonly List<Widget> _visibleWidgets = new();
+    private readonly MediaWidgetService _media = new();
+    private int _hoverWidget = -1;
+    private int _widgetDrag = -1;
+    private bool _widgetDragged;
+    private Vector2 _widgetDragOffset;
+    private Point _widgetDownMouse;
+    private string? _resizingWidgetId;
+    private bool _widgetResizeDrag;
 
     private readonly List<Workspace> _workspaces = WorkspaceStore.Load();
     private bool _connectMode;
@@ -441,8 +453,10 @@ internal sealed partial class OverlayForm : Form
             PinStore.Save(_pins);
             DrawStore.Save(_strokes);
             SaveWorkspaces();
+            WidgetStore.Save(_widgets);
         }
         catch (Exception ex) { Core.Log.Ex("exit: save state", ex); }
+        try { _media.Dispose(); } catch { }
         try { DisposeTouchpad(); } catch { }
         try { DisposeRawTouchpad(); } catch { }
         try { _hook.Dispose(); } catch { }
@@ -616,14 +630,16 @@ internal sealed partial class OverlayForm : Form
     {
         var list = new List<(Vector2, Vector2)>();
         foreach (var it in _items) if (!ReferenceEquals(it, exclude)) list.Add((it.WorldPos, it.WorldSize));
-        foreach (var p in _pins) if (!ReferenceEquals(p, exclude)) list.Add((p.Pos, p.SizeV));
+        foreach (var p in _visiblePins) if (!ReferenceEquals(p, exclude)) list.Add((p.Pos, p.SizeV));
+        foreach (var w in _visibleWidgets) if (!ReferenceEquals(w, exclude)) list.Add((w.Pos, w.SizeV));
         return list;
     }
 
     private List<(Vector2 pos, Vector2 size)> PinBoxes(object? exclude)
     {
         var list = new List<(Vector2, Vector2)>();
-        foreach (var p in _pins) if (!ReferenceEquals(p, exclude)) list.Add((p.Pos, p.SizeV));
+        foreach (var p in _visiblePins) if (!ReferenceEquals(p, exclude)) list.Add((p.Pos, p.SizeV));
+        foreach (var w in _visibleWidgets) if (!ReferenceEquals(w, exclude)) list.Add((w.Pos, w.SizeV));
         return list;
     }
 
@@ -784,7 +800,9 @@ internal sealed partial class OverlayForm : Form
             w *= scale; h *= scale;
             Vector2 wp = _camera.ScreenToWorld(new Vector2(screen.X, screen.Y));
             var p0 = Collision.Resolve(new Vector2(wp.X - w * 0.5f, wp.Y - h * 0.5f), new Vector2(w, h), Obstacles(null), 10f);
-            _pins.Add(new Pin { Kind = PinKind.Image, ImageFile = file, X = p0.X, Y = p0.Y, W = w, H = h });
+            _pins.Add(new Pin { Kind = PinKind.Image, ImageFile = file, DesktopId = CurrentDesktopKey(), X = p0.X, Y = p0.Y, W = w, H = h });
+            if (!string.IsNullOrEmpty(_pins[^1].DesktopId) && _pins[^1].DesktopId == CurrentDesktopKey())
+                _visiblePins.Add(_pins[^1]);
             PinStore.Save(_pins);
         }
         catch (Exception ex) { Core.Log.Ex("PasteAt", ex); }
@@ -795,8 +813,10 @@ internal sealed partial class OverlayForm : Form
         float w = 240f, h = 180f;
         Vector2 wp = _camera.ScreenToWorld(new Vector2(screen.X, screen.Y));
         var p0 = Collision.Resolve(new Vector2(wp.X - w * 0.5f, wp.Y - h * 0.5f), new Vector2(w, h), Obstacles(null), 10f);
-        var note = new Pin { Kind = PinKind.Note, X = p0.X, Y = p0.Y, W = w, H = h };
+        var note = new Pin { Kind = PinKind.Note, DesktopId = CurrentDesktopKey(), X = p0.X, Y = p0.Y, W = w, H = h };
         _pins.Add(note);
+        if (string.IsNullOrEmpty(note.DesktopId) || note.DesktopId == CurrentDesktopKey())
+            _visiblePins.Add(note);
         _editingPin = note;
         _resizing = null;
         PinStore.Save(_pins);
@@ -968,6 +988,15 @@ internal sealed partial class OverlayForm : Form
             Font = new System.Drawing.Font("Segoe UI", 9f),
         };
         menu.Items.Add("Add note here", null, (_, _) => NewNoteAt(p));
+        if (AppTheme.WidgetsEnabled)
+        {
+            var addWidget = new ToolStripMenuItem("Add widget");
+            addWidget.DropDownItems.Add("Clock & battery", null, (_, _) => AddWidget(WidgetKind.ClockBattery, p));
+            addWidget.DropDownItems.Add("Media", null, (_, _) => AddWidget(WidgetKind.Media, p));
+            addWidget.DropDownItems.Add("Checklist", null, (_, _) => AddWidget(WidgetKind.Checklist, p));
+            addWidget.DropDownItems.Add("Quick launch", null, (_, _) => AddWidget(WidgetKind.QuickLaunch, p));
+            menu.Items.Add(addWidget);
+        }
         menu.Items.Add("Snap all tiles to grid", null, (_, _) => SnapAllToGrid());
         var paste = (ToolStripMenuItem)menu.Items.Add("Paste image here", null, (_, _) => PasteAt(p));
         bool hasImg = false;
@@ -988,10 +1017,281 @@ internal sealed partial class OverlayForm : Form
             if (r != DialogResult.Yes) return;
         }
         _pins.Remove(pin);
+        _visiblePins.Remove(pin);
         if (pin.Kind == PinKind.Image) PinStore.DeleteImage(pin.ImageFile);
         if (_editingPin == pin) _editingPin = null;
         _hoverPin = -1; _hoverPinClose = false;
         PinStore.Save(_pins);
+    }
+
+    private string CurrentDesktopKey() =>
+        VirtualDesktop.ReadDesktopOrder().current?.ToString("N") ?? "";
+
+    private void RefreshVisibleWidgets()
+    {
+        _visibleWidgets.Clear();
+        _hoverWidget = -1;
+        if (!AppTheme.WidgetsEnabled) return;
+        string key = CurrentDesktopKey();
+        bool changed = false;
+        foreach (var w in _widgets)
+        {
+            // Legacy widgets without a desktop belong to the desktop they are first seen on.
+            if (string.IsNullOrEmpty(w.DesktopId)) { w.DesktopId = key; changed = true; }
+            if (w.DesktopId == key) _visibleWidgets.Add(w);
+        }
+        if (changed) WidgetStore.Save(_widgets);
+        if (_visibleWidgets.Any(w => w.Kind == WidgetKind.Media))
+            _media.Start();
+    }
+
+    private void RefreshVisiblePins()
+    {
+        _visiblePins.Clear();
+        _hoverPin = -1;
+        _hoverPinClose = false;
+        string key = CurrentDesktopKey();
+        bool changed = false;
+        foreach (var p in _pins)
+        {
+            // Legacy pins without a desktop are assigned to the desktop they are first seen on.
+            if (string.IsNullOrEmpty(p.DesktopId)) { p.DesktopId = key; changed = true; }
+            if (p.DesktopId == key) _visiblePins.Add(p);
+        }
+        if (changed) PinStore.Save(_pins);
+        if (_editingPin != null && !_visiblePins.Contains(_editingPin)) _editingPin = null;
+        if (_resizing != null && !_visiblePins.Contains(_resizing)) _resizing = null;
+    }
+
+    private void AddWidget(WidgetKind kind, Point screen)
+    {
+        (float ww, float hh) = WidgetLayout.DefaultSize(kind);
+        Vector2 wp = _camera.ScreenToWorld(new Vector2(screen.X, screen.Y));
+        Vector2 desired = new(wp.X - ww * 0.5f, wp.Y - hh * 0.5f);
+        Vector2 pos = Collision.Resolve(desired, new Vector2(ww, hh), Obstacles(null), 12f);
+        var widget = new Widget
+        {
+            Kind = kind,
+            DesktopId = CurrentDesktopKey(),
+            Title = WidgetLayout.DefaultTitle(kind),
+            X = pos.X,
+            Y = pos.Y,
+            W = ww,
+            H = hh,
+        };
+        if (kind == WidgetKind.Checklist)
+            widget.Checklist.Add(new ChecklistEntry { Text = "New item" });
+        _widgets.Add(widget);
+        WidgetStore.Save(_widgets);
+        RefreshVisibleWidgets();
+    }
+
+    private void RemoveWidget(Widget w)
+    {
+        _widgets.Remove(w);
+        if (_resizingWidgetId == w.Id) { _resizingWidgetId = null; _widgetResizeDrag = false; }
+        WidgetStore.Save(_widgets);
+        RefreshVisibleWidgets();
+    }
+
+    private void EditChecklistWidget(Widget w)
+    {
+        string initial = string.Join(Environment.NewLine,
+            w.Checklist.Select(e => (e.Done ? "[x] " : "[ ] ") + e.Text));
+        using var dlg = new TextPromptForm("Edit checklist", initial, multiline: true);
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        w.Checklist.Clear();
+        foreach (string raw in dlg.Value.Split('\n'))
+        {
+            string line = raw.TrimEnd('\r').Trim();
+            if (line.Length == 0) continue;
+            bool done = false;
+            if (line.StartsWith("[x]", StringComparison.OrdinalIgnoreCase))
+            {
+                done = true;
+                line = line[3..].TrimStart();
+            }
+            else if (line.StartsWith("[ ]"))
+            {
+                line = line[3..].TrimStart();
+            }
+            if (line.Length > 0) w.Checklist.Add(new ChecklistEntry { Text = line, Done = done });
+        }
+        WidgetStore.Save(_widgets);
+        Invalidate();
+    }
+
+    private void AddQuickLaunchApp(Widget w, bool useSelected)
+    {
+        string? path = null;
+        if (useSelected && _selected >= 0 && _selected < _items.Count)
+            path = NativeMethods.ProcessPath(_items[_selected].Hwnd);
+        else
+        {
+            using var dlg = new OpenFileDialog
+            {
+                Title = "Add quick launch app",
+                Filter = "Apps and shortcuts (*.exe;*.lnk)|*.exe;*.lnk|All files (*.*)|*.*",
+            };
+            if (dlg.ShowDialog(this) == DialogResult.OK) path = dlg.FileName;
+        }
+        if (string.IsNullOrWhiteSpace(path)) return;
+        if (!w.QuickLaunch.Contains(path, StringComparer.OrdinalIgnoreCase))
+            w.QuickLaunch.Add(path);
+        WidgetStore.Save(_widgets);
+        Invalidate();
+    }
+
+    private void LaunchQuickLaunchItem(string path)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+            HideOverlay();
+        }
+        catch (Exception ex) { Core.Log.Ex("QuickLaunch", ex); }
+    }
+
+    private void ShowWidgetMenu(Point p, Widget w)
+    {
+        var menu = new ContextMenuStrip
+        {
+            BackColor = Color.FromArgb(28, 30, 36),
+            ForeColor = Color.White,
+            ShowImageMargin = false,
+            Font = new Font("Segoe UI", 9f),
+        };
+        if (w.Kind == WidgetKind.Checklist)
+        {
+            menu.Items.Add("Edit checklist…", null, (_, _) => EditChecklistWidget(w));
+            menu.Items.Add("Clear completed", null, (_, _) =>
+            {
+                w.Checklist.RemoveAll(e => e.Done);
+                WidgetStore.Save(_widgets);
+                Invalidate();
+            });
+        }
+        else if (w.Kind == WidgetKind.QuickLaunch)
+        {
+            var addSelected = new ToolStripMenuItem("Add selected app", null, (_, _) => AddQuickLaunchApp(w, true));
+            addSelected.Enabled = _selected >= 0 && _selected < _items.Count;
+            menu.Items.Add(addSelected);
+            menu.Items.Add("Add app…", null, (_, _) => AddQuickLaunchApp(w, false));
+            menu.Items.Add("Clear apps", null, (_, _) => { w.QuickLaunch.Clear(); WidgetStore.Save(_widgets); Invalidate(); });
+        }
+        menu.Items.Add(w.Locked ? "Unlock (allow moving)" : "Lock in place", null, (_, _) =>
+        {
+            w.Locked = !w.Locked;
+            WidgetStore.Save(_widgets);
+            Invalidate();
+        });
+        var (dw, dh) = WidgetLayout.DefaultSize(w.Kind);
+        menu.Items.Add("Reset size", null, (_, _) =>
+        {
+            w.W = dw; w.H = dh; WidgetStore.Save(_widgets); Invalidate();
+        });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Remove widget", null, (_, _) => RemoveWidget(w));
+        menu.Show(this, p);
+    }
+
+    private int WidgetHit(Point screen)
+    {
+        if (Drilled || _visibleWidgets.Count == 0) return -1;
+        Vector2 world = _camera.ScreenToWorld(new Vector2(screen.X, screen.Y));
+        for (int i = _visibleWidgets.Count - 1; i >= 0; i--)
+            if (_visibleWidgets[i].Contains(world)) return i;
+        return -1;
+    }
+
+    private void UpdateWidgetHover(Point p)
+    {
+        _hoverWidget = WidgetHit(p);
+    }
+
+    private void UpdateWidgetCursor(Point p)
+    {
+        Cursor want = Cursors.Default;
+        if (_widgetResizeDrag)
+        {
+            want = Cursors.SizeNWSE;
+        }
+        else if (!Drilled)
+        {
+            int hit = WidgetHit(p);
+            if (hit >= 0)
+            {
+                Widget w = _visibleWidgets[hit];
+                Vector2 world = _camera.ScreenToWorld(new Vector2(p.X, p.Y));
+                if (WidgetLayout.InRect(WidgetLayout.ResizeHandle(w), world)) want = Cursors.SizeNWSE;
+                else if (WidgetLayout.InRect(WidgetLayout.CloseButton(w), world)) want = Cursors.Hand;
+            }
+        }
+        if (Cursor != want) Cursor = want;
+    }
+
+    private bool WidgetMouseDown(MouseEventArgs e)
+    {
+        int hit = WidgetHit(e.Location);
+        if (hit < 0) return false;
+        Widget w = _visibleWidgets[hit];
+        Vector2 world = _camera.ScreenToWorld(new Vector2(e.X, e.Y));
+
+        if (WidgetLayout.InRect(WidgetLayout.CloseButton(w), world))
+        {
+            RemoveWidget(w);
+            return true;
+        }
+
+        if (WidgetLayout.InRect(WidgetLayout.ResizeHandle(w), world))
+        {
+            _resizingWidgetId = w.Id;
+            _widgetResizeDrag = true;
+            _lastMouse = e.Location;
+            return true;
+        }
+
+        if (w.Kind == WidgetKind.Media)
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                if (!WidgetLayout.InRect(WidgetLayout.MediaButton(w, i), world)) continue;
+                if (i == 0) _media.Previous();
+                else if (i == 1) _media.TogglePlayPause();
+                else _media.Next();
+                return true;
+            }
+        }
+        else if (w.Kind == WidgetKind.Checklist)
+        {
+            int row = WidgetLayout.ChecklistRowAt(w, world);
+            if (row >= 0)
+            {
+                w.Checklist[row].Done = !w.Checklist[row].Done;
+                WidgetStore.Save(_widgets);
+                Invalidate();
+                return true;
+            }
+        }
+        else if (w.Kind == WidgetKind.QuickLaunch)
+        {
+            int row = WidgetLayout.QuickRowAt(w, world);
+            if (row >= 0 && row < w.QuickLaunch.Count)
+            {
+                LaunchQuickLaunchItem(w.QuickLaunch[row]);
+                return true;
+            }
+        }
+
+        if (w.Locked) return true;
+        _editingPin = null;
+        _resizing = null;
+        _widgetDrag = hit;
+        _widgetDragged = false;
+        _widgetDownMouse = e.Location;
+        _widgetDragOffset = world - w.Pos;
+        _lastMouse = e.Location;
+        return true;
     }
 
     private void SaveWorkspaces() => WorkspaceStore.SaveAll(_workspaces);
@@ -1198,10 +1498,10 @@ internal sealed partial class OverlayForm : Form
     {
         _hoverPin = -1;
         _hoverPinClose = false;
-        for (int i = _pins.Count - 1; i >= 0; i--)
+        for (int i = _visiblePins.Count - 1; i >= 0; i--)
         {
-            Vector2 tl = _camera.WorldToScreen(_pins[i].Pos);
-            Vector2 br = _camera.WorldToScreen(_pins[i].Pos + _pins[i].SizeV);
+            Vector2 tl = _camera.WorldToScreen(_visiblePins[i].Pos);
+            Vector2 br = _camera.WorldToScreen(_visiblePins[i].Pos + _visiblePins[i].SizeV);
             var s = new System.Drawing.RectangleF(tl.X, tl.Y, br.X - tl.X, br.Y - tl.Y);
             if (s.Width < 30f || s.Height < 24f) continue;
             var cr = Render.Renderer.CloseButtonRect(s.X, s.Y, s.Width, s.Height);
@@ -1284,6 +1584,10 @@ internal sealed partial class OverlayForm : Form
         _commitTargetHwnd = IntPtr.Zero;
         _bookmarkTargetHwnd = IntPtr.Zero;
         _tileDrag = -1;
+        _widgetDrag = -1;
+        _widgetDragged = false;
+        _widgetResizeDrag = false;
+        _resizingWidgetId = null;
         _tileDragMoved = false;
         _tileDragClickable = false;
         _dragBefore = null;
@@ -1293,6 +1597,8 @@ internal sealed partial class OverlayForm : Form
         _tintFade = 0f;
         _hoverBookmarkSlot = -1;
         RefreshBookmarkCards();
+        RefreshVisiblePins();
+        RefreshVisibleWidgets();
 
         _camera.Viewport = new Vector2(ClientSize.Width, ClientSize.Height);
         bool zoomedOut = false;
@@ -1709,6 +2015,7 @@ internal sealed partial class OverlayForm : Form
             _renderer?.ApplyTheme(AppTheme); ApplyTunables(); SyncWallpaper(true);
             ApplyHotkeys();
             ApplyPreviewScale();
+            RefreshVisibleWidgets();
             ApplySystemTouchpadTakeover();
             if (!AppTheme.ShowPaintButton) { _draw.Active = false; _drawing = null; }
         };
@@ -1745,6 +2052,15 @@ internal sealed partial class OverlayForm : Form
         _drawPanning = false;
         _connectMode = false;
         _connectFromIdx = -1;
+        _widgetDrag = -1;
+        _widgetDragged = false;
+        _widgetResizeDrag = false;
+        _resizingWidgetId = null;
+        _hoverWidget = -1;
+        _visiblePins.Clear();
+        _hoverPin = -1;
+        _hoverPinClose = false;
+        Cursor = Cursors.Default;
         _wsLabelDrag = null;
         SetDesktopIconsHidden(false);
 
@@ -2489,10 +2805,11 @@ internal sealed partial class OverlayForm : Form
             }
             _renderer!.Render(_camera, _items, _selected, _bitmapProvider!, commitFade, openFade,
                 _captures?.WallpaperBitmap, _hoverIndex, _hoverClose, dt,
-                drilled ? null : _pins, _hoverPin, _hoverPinClose, _editingPin?.Id, _resizing?.Id, _draw,
+                drilled ? null : _visiblePins, _hoverPin, _hoverPinClose, _editingPin?.Id, _resizing?.Id, _draw,
                 drilled ? -1 : _snapTarget,
                 drilled ? null : _workspaces, connFrom, connTo, _tintFade,
-                drilled ? null : _ghosts, drilled ? null : GetBookmarkCards(), _hoverBookmarkSlot);
+                drilled ? null : _ghosts, drilled ? null : GetBookmarkCards(), _hoverBookmarkSlot,
+                drilled ? null : _visibleWidgets, drilled ? -1 : _hoverWidget, _media);
         }
         catch (Exception ex)
         {
@@ -2551,7 +2868,9 @@ internal sealed partial class OverlayForm : Form
         if (e.Button == MouseButtons.Right)
         {
             UpdatePinHover(e.Location);
-            if (_hoverPin >= 0) { ShowPinMenu(e.Location, _pins[_hoverPin]); return; }
+            if (_hoverPin >= 0) { ShowPinMenu(e.Location, _visiblePins[_hoverPin]); return; }
+            int widgetHit = WidgetHit(e.Location);
+            if (widgetHit >= 0) { ShowWidgetMenu(e.Location, _visibleWidgets[widgetHit]); return; }
             var wsl = WorkspaceLabelHit(e.Location);
             if (wsl != null) { ShowWorkspaceMenu(e.Location, wsl); return; }
             if (HitTest(e.Location) >= 0) { ShowTileMenu(e.Location); return; }
@@ -2564,7 +2883,7 @@ internal sealed partial class OverlayForm : Form
             UpdatePinHover(e.Location);
             if (_hoverPin >= 0)
             {
-                Pin pin = _pins[_hoverPin];
+                Pin pin = _visiblePins[_hoverPin];
                 if (_hoverPinClose) { RemovePin(pin); return; }
                 if (_resizing == pin) { _pinResizeDrag = true; _lastMouse = e.Location; return; }
                 _resizing = null;
@@ -2576,6 +2895,8 @@ internal sealed partial class OverlayForm : Form
                 _pinDragOffset = _camera.ScreenToWorld(new Vector2(e.X, e.Y)) - pin.Pos;
                 return;
             }
+
+            if (WidgetMouseDown(e)) return;
 
             var wsl = WorkspaceLabelHit(e.Location);
             if (wsl != null)
@@ -2727,9 +3048,39 @@ internal sealed partial class OverlayForm : Form
 
         UpdateButtonHover(e.Location);
         UpdateBookmarkHover(e.Location);
+        UpdateWidgetHover(e.Location);
+        UpdateWidgetCursor(e.Location);
         if (_draw.Active) { HandleDrawMove(e); return; }
 
         if (_connectMode) { _lastMouse = e.Location; Invalidate(); return; }
+
+        if (_widgetResizeDrag && _resizingWidgetId != null)
+        {
+            Widget? rw = _widgets.Find(x => x.Id == _resizingWidgetId);
+            if (rw != null)
+            {
+                Vector2 wld = _camera.ScreenToWorld(new Vector2(e.X, e.Y));
+                rw.W = MathF.Max(WidgetLayout.MinWidth, wld.X - rw.X);
+                rw.H = MathF.Max(WidgetLayout.MinHeight, wld.Y - rw.Y);
+            }
+            _lastMouse = e.Location;
+            return;
+        }
+
+        if (_widgetDrag >= 0)
+        {
+            if (Math.Abs(e.X - _widgetDownMouse.X) + Math.Abs(e.Y - _widgetDownMouse.Y) > DragThreshold)
+                _widgetDragged = true;
+            if (_widgetDragged && _widgetDrag < _visibleWidgets.Count)
+            {
+                Vector2 wld = _camera.ScreenToWorld(new Vector2(e.X, e.Y)) - _widgetDragOffset;
+                Widget w = _visibleWidgets[_widgetDrag];
+                w.X = wld.X;
+                w.Y = wld.Y;
+            }
+            _lastMouse = e.Location;
+            return;
+        }
 
         if (_wsLabelDrag != null)
         {
@@ -2762,11 +3113,11 @@ internal sealed partial class OverlayForm : Form
         {
             if (Math.Abs(e.X - _pinDownMouse.X) + Math.Abs(e.Y - _pinDownMouse.Y) > DragThreshold)
                 _pinDragged = true;
-            if (_pinDragged && _pinDrag < _pins.Count)
+            if (_pinDragged && _pinDrag < _visiblePins.Count)
             {
                 Vector2 w = _camera.ScreenToWorld(new Vector2(e.X, e.Y)) - _pinDragOffset;
-                _pins[_pinDrag].X = w.X;
-                _pins[_pinDrag].Y = w.Y;
+                _visiblePins[_pinDrag].X = w.X;
+                _visiblePins[_pinDrag].Y = w.Y;
             }
             _lastMouse = e.Location;
             return;
@@ -2856,6 +3207,29 @@ internal sealed partial class OverlayForm : Form
             return;
         }
 
+        if (_widgetResizeDrag)
+        {
+            _widgetResizeDrag = false;
+            _resizingWidgetId = null;
+            WidgetStore.Save(_widgets);
+            return;
+        }
+
+        if (_widgetDrag >= 0)
+        {
+            if (_widgetDragged && _widgetDrag < _visibleWidgets.Count)
+            {
+                Widget w = _visibleWidgets[_widgetDrag];
+                Vector2 np = Collision.Resolve(w.Pos, w.SizeV, Obstacles(w), 12f);
+                w.X = np.X;
+                w.Y = np.Y;
+            }
+            _widgetDrag = -1;
+            _widgetDragged = false;
+            WidgetStore.Save(_widgets);
+            return;
+        }
+
         if (_wsLabelDrag != null)
         {
             _wsLabelDrag = null;
@@ -2872,9 +3246,9 @@ internal sealed partial class OverlayForm : Form
 
         if (_pinDrag >= 0)
         {
-            if (_pinDragged && _pinDrag < _pins.Count)
+            if (_pinDragged && _pinDrag < _visiblePins.Count)
             {
-                var pin = _pins[_pinDrag];
+                var pin = _visiblePins[_pinDrag];
                 var np = Collision.Resolve(pin.Pos, pin.SizeV, Obstacles(pin), 10f);
                 pin.X = np.X; pin.Y = np.Y;
             }
@@ -2977,7 +3351,7 @@ internal sealed partial class OverlayForm : Form
                 var obstacles = new List<(Vector2 pos, Vector2 size)>();
                 foreach (var it in _items)
                     if (!_dragCluster.Contains(it)) obstacles.Add((it.WorldPos, it.WorldSize));
-                foreach (var pin in _pins) obstacles.Add((pin.Pos, pin.SizeV));
+                foreach (var pin in _visiblePins) obstacles.Add((pin.Pos, pin.SizeV));
                 Vector2 delta = Collision.ResolveGroup(group, obstacles, 12f);
                 if (delta.LengthSquared() > 0.5f)
                     foreach (var m in cluster)
@@ -3065,10 +3439,12 @@ internal sealed partial class OverlayForm : Form
             SizeStore.Save(SavedSizes);
             PinStore.Save(_pins);
             DrawStore.Save(_strokes);
+            WidgetStore.Save(_widgets);
             Application.Idle -= OnIdle;
             Application.ApplicationExit -= OnApplicationExit;
             DisposeTouchpad();
             DisposeRawTouchpad();
+            _media.Dispose();
             SystemTouchpadSettings.Restore();
             if (_foreHook != IntPtr.Zero) { NativeMethods.UnhookWinEvent(_foreHook); _foreHook = IntPtr.Zero; }
             _hook?.Dispose();

@@ -22,6 +22,7 @@ internal sealed class Theme
     public bool ShowPaintButton { get; set; } = false;
     public bool RememberZoom { get; set; } = false;
     public bool DragToTile { get; set; } = false;
+    public bool WidgetsEnabled { get; set; } = false;
     public int GlowIntensity { get; set; } = 12;
 
     public int CornerRadius { get; set; } = 8;
@@ -148,6 +149,7 @@ internal sealed class Theme
         ShowPaintButton = ShowPaintButton,
         RememberZoom = RememberZoom,
         DragToTile = DragToTile,
+        WidgetsEnabled = WidgetsEnabled,
         GlowIntensity = GlowIntensity,
         CornerRadius = CornerRadius,
         TileGap = TileGap,

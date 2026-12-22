@@ -260,6 +260,7 @@ internal sealed class SettingsForm : Form, IMessageFilter
         y += 46;
 
         Section("Layout", ref y);
+        Toggle("Enable canvas widgets (opt-in)", () => _theme.WidgetsEnabled, v => _theme.WidgetsEnabled = v, ref y);
         Toggle("Drag-to-tile windows", () => _theme.DragToTile, v => _theme.DragToTile = v, ref y, beta: true);
         Button("Rearrange all tiles", ModernUI.Accent, () => { RearrangeRequested?.Invoke(); Close(); }, ref y);
 
@@ -439,6 +440,7 @@ internal sealed class SettingsForm : Form, IMessageFilter
         _theme.ShowTileOutline = d.ShowTileOutline; _theme.WindowShadows = d.WindowShadows;
         _theme.ShowPaintButton = d.ShowPaintButton; _theme.RememberZoom = d.RememberZoom;
         _theme.DragToTile = d.DragToTile;
+        _theme.WidgetsEnabled = d.WidgetsEnabled;
         _theme.GlowIntensity = d.GlowIntensity;
         _theme.CornerRadius = d.CornerRadius; _theme.TileGap = d.TileGap;
         _theme.HoverLift = d.HoverLift; _theme.AnimSpeed = d.AnimSpeed;
