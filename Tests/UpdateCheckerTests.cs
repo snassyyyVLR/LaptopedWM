@@ -192,4 +192,160 @@ public class UpdateCheckerTests
         Assert.NotNull(info);
         Assert.Equal(new Version(1, 10, 0), info!.Version);
     }
+
+    // ---------- Skipped-version persistence (temp paths only; never touches %APPDATA%) ----------
+
+    private static string NewTempDir()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"LaptopedWM-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    [Fact]
+    public void SkippedTagRoundTripsThroughFile()
+    {
+        string dir = NewTempDir();
+        string path = Path.Combine(dir, "skipped-update.txt");
+        try
+        {
+            Assert.Null(UpdateChecker.ReadSkippedTag(path));
+
+            UpdateChecker.WriteSkippedTag(path, "v1.6.0");
+            string? stored = UpdateChecker.ReadSkippedTag(path);
+            Assert.Equal("v1.6.0", stored);
+            Assert.True(UpdateChecker.IsSkippedTag(stored, "v1.6.0"));
+            Assert.True(UpdateChecker.IsSkippedTag(stored, " V1.6.0 "));
+            Assert.False(UpdateChecker.IsSkippedTag(stored, "v1.6.1"));
+            Assert.False(UpdateChecker.IsSkippedTag(stored, null));
+            Assert.False(UpdateChecker.IsSkippedTag(null, "v1.6.0"));
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+    }
+
+    [Fact]
+    public void SkippedTagOverwriteAndClear()
+    {
+        string dir = NewTempDir();
+        string path = Path.Combine(dir, "nested", "skipped-update.txt");
+        try
+        {
+            UpdateChecker.WriteSkippedTag(path, "v1.6.0");
+            UpdateChecker.WriteSkippedTag(path, "  v1.7.0  ");
+            Assert.Equal("v1.7.0", UpdateChecker.ReadSkippedTag(path));
+
+            UpdateChecker.WriteSkippedTag(path, "   ");
+            Assert.False(File.Exists(path));
+            Assert.Null(UpdateChecker.ReadSkippedTag(path));
+
+            UpdateChecker.WriteSkippedTag(path, "v1.8.0");
+            Assert.True(File.Exists(path));
+            UpdateChecker.WriteSkippedTag(path, null);
+            Assert.False(File.Exists(path));
+            Assert.Null(UpdateChecker.ReadSkippedTag(path));
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+    }
+
+    [Fact]
+    public void SkippedTagReadTrimsWhitespaceAndBom()
+    {
+        string dir = NewTempDir();
+        string path = Path.Combine(dir, "skipped-update.txt");
+        try
+        {
+            File.WriteAllText(path, "\uFEFFv1.6.0\r\n");
+            Assert.Equal("v1.6.0", UpdateChecker.ReadSkippedTag(path));
+
+            File.WriteAllText(path, "  \r\n\t");
+            Assert.Null(UpdateChecker.ReadSkippedTag(path));
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+    }
+
+    [Fact]
+    public void IsSkippedTagHandlesMissingOrEmptyValues()
+    {
+        Assert.False(UpdateChecker.IsSkippedTag(null, "v1.6.0"));
+        Assert.False(UpdateChecker.IsSkippedTag("   ", "v1.6.0"));
+        Assert.False(UpdateChecker.IsSkippedTag("v1.6.0", ""));
+        Assert.False(UpdateChecker.IsSkippedTag("v1.6.0", null));
+    }
+}
+
+public class UpdateInstallerTests
+{
+    [Fact]
+    public void SignalStartupSuccessWritesGuardMarkerFromEnvVar()
+    {
+        string? previous = Environment.GetEnvironmentVariable(UpdateInstaller.GuardEnvVar);
+        string marker = Path.Combine(Path.GetTempPath(), $"LaptopedWM-update-ok-{Guid.NewGuid():N}.txt");
+        try
+        {
+            Assert.False(File.Exists(marker));
+            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, marker);
+            UpdateInstaller.SignalStartupSuccess();
+            Assert.True(File.Exists(marker));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, previous);
+            try { if (File.Exists(marker)) File.Delete(marker); } catch { }
+        }
+    }
+
+    [Fact]
+    public void SignalStartupSuccessCreatesMissingMarkerDirectory()
+    {
+        string? previous = Environment.GetEnvironmentVariable(UpdateInstaller.GuardEnvVar);
+        string dir = Path.Combine(Path.GetTempPath(), $"LaptopedWM-guard-{Guid.NewGuid():N}");
+        string marker = Path.Combine(dir, "update-ok.txt");
+        try
+        {
+            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, marker);
+            UpdateInstaller.SignalStartupSuccess();
+            Assert.True(File.Exists(marker));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, previous);
+            try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void SignalStartupSuccessIsNoOpWithoutEnvVar()
+    {
+        string? previous = Environment.GetEnvironmentVariable(UpdateInstaller.GuardEnvVar);
+        try
+        {
+            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, null);
+            UpdateInstaller.SignalStartupSuccess();
+            UpdateInstaller.SignalStartupSuccess(null);
+            UpdateInstaller.SignalStartupSuccess("   ");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, previous);
+        }
+    }
+
+    [Fact]
+    public void SignalStartupSuccessLogsAndDoesNotThrowForInvalidPath()
+    {
+        string? previous = Environment.GetEnvironmentVariable(UpdateInstaller.GuardEnvVar);
+        string dir = Path.Combine(Path.GetTempPath(), $"LaptopedWM-guard-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // A directory path cannot be written as a file: must be swallowed and logged.
+            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, dir);
+            UpdateInstaller.SignalStartupSuccess();
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, previous);
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
 }

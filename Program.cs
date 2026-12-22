@@ -39,6 +39,10 @@ internal static class Program
         using (var overlay = new OverlayForm())
         {
             _ = overlay.Handle;
+            // Confirm to a waiting update helper that this build started: only once the overlay
+            // handle exists, but before the message loop, so a crash/hang in the OverlayForm
+            // constructor or handle creation still triggers rollback.
+            UpdateInstaller.SignalStartupSuccess();
             Application.Run(new ApplicationContext());
         }
 

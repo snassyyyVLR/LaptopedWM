@@ -269,20 +269,57 @@ internal sealed class CaptureManager : IDisposable
     /// it renders) to grab one good frame and persist its snapshot, then pause it again so the
     /// capture border goes away. Returns true when finished (got a frame, or the window is gone).
     /// Called repeatedly by a timer while the overlay is hidden.</summary>
-    public bool FocusSnapshotStep(IntPtr hwnd)
+    public bool FocusSnapshotStep(IntPtr hwnd, string? snapshotKey = null)
     {
-        if (!_caps.TryGetValue(hwnd, out var cap) || cap.IsClosed) return true;
+        bool created = false;
+        if (!_caps.TryGetValue(hwnd, out var cap) || cap.IsClosed)
+        {
+            if (!Native.NativeMethods.IsWindow(hwnd)) return true;
+            try
+            {
+                cap = new WindowCapture(hwnd, _d3d, _ctx, _d2d, _rtDevice);
+                cap.SetPreviewScale(PreviewScale);
+                _caps[hwnd] = cap;
+                if (!string.IsNullOrEmpty(snapshotKey)) _appKeys[hwnd] = snapshotKey;
+                created = true;
+            }
+            catch (Exception ex)
+            {
+                Core.Log.Ex("FocusSnapshotStep.Create", ex);
+                return true;
+            }
+        }
         try
         {
             cap.Resume();   // starts a session if it was paused (no-op if already running)
             cap.Update();   // pull whatever frame is ready
         }
-        catch { return true; }
+        catch
+        {
+            if (created)
+            {
+                try { cap.Dispose(); } catch { }
+                _caps.Remove(hwnd);
+                _appKeys.Remove(hwnd);
+            }
+            return true;
+        }
 
         if (cap.HasContent)
         {
-            SaveSnapshots();
-            cap.Pause();    // drop the capture border again
+            SaveSnapshotOne(hwnd, cap, now: DateTime.UtcNow, respectThrottle: false);
+            if (created)
+            {
+                try { cap.Dispose(); } catch { }
+                _caps.Remove(hwnd);
+                _appKeys.Remove(hwnd);
+                _healAttempts.Remove(hwnd);
+                _failCounts.Remove(hwnd);
+            }
+            else
+            {
+                cap.Pause();    // drop the capture border again
+            }
             var sb = new System.Text.StringBuilder(80);
             Native.NativeMethods.GetWindowText(hwnd, sb, sb.Capacity);
             Core.Log.Write($"focus-snapshot saved: '{sb}'");
@@ -295,19 +332,23 @@ internal sealed class CaptureManager : IDisposable
     {
         var now = DateTime.UtcNow;
         foreach (var (hwnd, cap) in _caps)
-        {
-            if (!cap.HasContent || cap.IsClosed) continue;
-            if (!_appKeys.TryGetValue(hwnd, out var appKey)) continue;
+            SaveSnapshotOne(hwnd, cap, now, respectThrottle: true);
+    }
 
-            if (_snapSaved.TryGetValue(appKey, out var when) && (now - when).TotalSeconds < 1.5) continue;
+    private bool SaveSnapshotOne(IntPtr hwnd, WindowCapture cap, DateTime now, bool respectThrottle)
+    {
+        if (!cap.HasContent || cap.IsClosed) return false;
+        if (!_appKeys.TryGetValue(hwnd, out var snapshotKey)) return false;
+        if (respectThrottle && _snapSaved.TryGetValue(snapshotKey, out var when) &&
+            (now - when).TotalSeconds < 1.5)
+            return false;
 
-            using var bmp = cap.ReadGoodBitmap();
-            if (bmp == null) continue;
-            SnapStore.Save(appKey, bmp);
-            _snapSaved[appKey] = now;
-
-            if (_snapCache.Remove(appKey, out var old)) old?.Dispose();
-        }
+        using var bmp = cap.ReadGoodBitmap();
+        if (bmp == null) return false;
+        SnapStore.Save(snapshotKey, bmp);
+        _snapSaved[snapshotKey] = now;
+        if (_snapCache.Remove(snapshotKey, out var old)) old?.Dispose();
+        return true;
     }
 
     private ID2D1Bitmap? LoadD2D(string path)

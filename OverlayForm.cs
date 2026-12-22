@@ -50,6 +50,8 @@ internal sealed partial class OverlayForm : Form
     private int _tileDrag = -1;
     private bool _tileDragMoved;
     private bool _tileDragClickable;
+    private Dictionary<IntPtr, Vector2>? _dragBefore;
+    private readonly LayoutHistory _layoutHistory = new();
     private HashSet<WindowItem>? _dragCluster;
     private Point _tileDownMouse;
     private int _drillOnClick = -1;
@@ -127,14 +129,13 @@ internal sealed partial class OverlayForm : Form
         if (root == IntPtr.Zero) return;
         BumpMru(root);
 
-        // Windows 10 only: the window that just came to the foreground is visible, so it's
-        // actually rendering right now. Grab a snapshot of it while we can - on Win10 captures are
-        // paused when the overlay is hidden, so apps (especially Chromium ones that stop drawing
-        // when occluded) would otherwise never get a good frame. Win11 captures continuously, so
-        // it's left untouched.
-        if (!NativeMethods.IsWindows11 && _captures != null)
+        // The window that just became foreground (including after a virtual-desktop switch) is
+        // visible and rendering right now. Captures are paused while hidden, so refresh its
+        // per-desktop snapshot while we can; Chromium apps often stop drawing when occluded.
+        if (_captures != null)
         {
             _focusHwnd = root;
+            _focusSnapshotKey = WindowScanner.SnapshotKeyForWindow(root);
             _focusTicks = 0;
             _focusTimer.Start();
         }
@@ -142,6 +143,7 @@ internal sealed partial class OverlayForm : Form
 
     private System.Windows.Forms.Timer _focusTimer = null!;
     private IntPtr _focusHwnd;
+    private string _focusSnapshotKey = "";
     private int _focusTicks;
 
     private void FocusCaptureTick()
@@ -151,11 +153,12 @@ internal sealed partial class OverlayForm : Form
             _focusTimer.Stop();
             return;
         }
-        bool done = _captures.FocusSnapshotStep(_focusHwnd);
-        if (done || ++_focusTicks >= 14) // ~1.1s budget to land a good frame
+        bool done = _captures.FocusSnapshotStep(_focusHwnd, _focusSnapshotKey);
+        if (done || ++_focusTicks >= 20) // ~1.6s budget to land a good frame
         {
             _focusTimer.Stop();
             _focusHwnd = IntPtr.Zero;
+            _focusSnapshotKey = "";
         }
     }
 
@@ -240,7 +243,7 @@ internal sealed partial class OverlayForm : Form
 
     private async Task CheckForUpdatesAsync(bool manual = false)
     {
-        UpdateInfo? info = await UpdateChecker.GetUpdateAsync(ignoreOptOut: manual);
+        UpdateInfo? info = await UpdateChecker.GetUpdateAsync(ignoreOptOut: manual, ignoreSkipped: manual);
         if (info == null)
         {
             if (!manual) return;
@@ -269,10 +272,23 @@ internal sealed partial class OverlayForm : Form
             Verification = new TaskDialogVerificationCheckBox("Don't notify me about updates again"),
         };
         page.Created += (_, _) => BringTaskDialogToFront(page);
+        if (!string.IsNullOrWhiteSpace(info.Notes))
+        {
+            string notes = info.Notes!.Trim();
+            if (notes.Length > 4000) notes = notes[..4000] + "\n…";
+            page.Expander = new TaskDialogExpander(notes)
+            {
+                Expanded = false,
+                CollapsedButtonText = "Release notes",
+                ExpandedButtonText = "Hide release notes",
+            };
+        }
         var install = new TaskDialogButton("Install update");
+        var skip = new TaskDialogButton("Skip this version");
         var later = new TaskDialogButton("Later");
         var downloadPage = new TaskDialogButton("Download page");
         page.Buttons.Add(install);
+        page.Buttons.Add(skip);
         page.Buttons.Add(later);
         page.Buttons.Add(downloadPage);
 
@@ -283,6 +299,11 @@ internal sealed partial class OverlayForm : Form
         if (page.Verification.Checked) UpdateChecker.DisableForever();
         if (result == downloadPage)
             OpenReleasePage(info.ReleaseUrl);
+        else if (result == skip)
+        {
+            UpdateChecker.SkipTag(info.Tag);
+            Core.Log.Write($"UpdateChecker: skipped version {info.Tag}");
+        }
         else if (result == install)
             await InstallUpdateAsync(info);
     }
@@ -670,6 +691,7 @@ internal sealed partial class OverlayForm : Form
     private void RearrangeAll()
     {
         _drillApp = null;
+        var before = LayoutOps.Snapshot(_items);
 
         foreach (var it in _items)
         {
@@ -681,6 +703,56 @@ internal sealed partial class OverlayForm : Form
         _captures?.Sync(_allWindows);
         _selected = _items.Count > 0 ? 0 : -1;
         _camera.FitAll(_items, animate: true);
+        _layoutHistory.Push(before, LayoutOps.Snapshot(_items));
+    }
+
+    private void UndoLayout() => ApplyLayoutHistory(undo: true);
+    private void RedoLayout() => ApplyLayoutHistory(undo: false);
+
+    private void ApplyLayoutHistory(bool undo)
+    {
+        Dictionary<IntPtr, Vector2>? state;
+        bool ok = undo ? _layoutHistory.Undo(out state) : _layoutHistory.Redo(out state);
+        if (!ok || state == null) return;
+        bool changed = false;
+        foreach (var it in _items)
+        {
+            if (it.IsOtherDesktop || !state.TryGetValue(it.Hwnd, out Vector2 pos)) continue;
+            it.WorldPos = pos;
+            it.Sliding = false;
+            Remember(it);
+            changed = true;
+        }
+        if (changed) Invalidate();
+    }
+
+    private void SnapTileToGrid(WindowItem it)
+    {
+        if (it.IsOtherDesktop) return;
+        var before = LayoutOps.Snapshot(_items);
+        it.Sliding = false;
+        it.WorldPos = Collision.Resolve(LayoutOps.Snap(it.WorldPos), it.WorldSize, Obstacles(it), 12f);
+        Remember(it);
+        _layoutHistory.Push(before, LayoutOps.Snapshot(_items));
+    }
+
+    private void SnapAllToGrid()
+    {
+        var before = LayoutOps.Snapshot(_items);
+        var placed = new List<(Vector2 pos, Vector2 size)>();
+        var pins = PinBoxes(null);
+        foreach (var it in _items)
+        {
+            if (it.IsOtherDesktop) continue;
+            it.Sliding = false;
+            var obstacles = new List<(Vector2 pos, Vector2 size)>(placed);
+            obstacles.AddRange(pins);
+            it.WorldPos = Collision.Resolve(LayoutOps.Snap(it.WorldPos), it.WorldSize, obstacles, 12f);
+            placed.Add((it.WorldPos, it.WorldSize));
+            Remember(it);
+        }
+        _layoutHistory.Push(before, LayoutOps.Snapshot(_items));
+        Invalidate();
     }
 
     private Pin? _resizing;
@@ -885,6 +957,7 @@ internal sealed partial class OverlayForm : Form
             Font = new System.Drawing.Font("Segoe UI", 9f),
         };
         menu.Items.Add("Add note here", null, (_, _) => NewNoteAt(p));
+        menu.Items.Add("Snap all tiles to grid", null, (_, _) => SnapAllToGrid());
         var paste = (ToolStripMenuItem)menu.Items.Add("Paste image here", null, (_, _) => PasteAt(p));
         bool hasImg = false;
         try { hasImg = Clipboard.ContainsImage(); } catch { }
@@ -1171,6 +1244,12 @@ internal sealed partial class OverlayForm : Form
     /// Downscale live preview textures once the number of distinct open apps reaches the
     /// configured threshold. Recomputed whenever the window set or settings change.
     /// </summary>
+    private static bool IsOnBattery()
+    {
+        try { return SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline; }
+        catch { return false; }
+    }
+
     private void ApplyPreviewScale()
     {
         if (_captures == null) return;
@@ -1196,6 +1275,7 @@ internal sealed partial class OverlayForm : Form
         _tileDrag = -1;
         _tileDragMoved = false;
         _tileDragClickable = false;
+        _dragBefore = null;
         _dragCluster = null;
         _drillOnClick = -1;
         _rescanT = 0f;
@@ -2067,6 +2147,25 @@ internal sealed partial class OverlayForm : Form
             e.SuppressKeyPress = true;
             return;
         }
+
+        if ((mods & AltTabHook.ModCtrl) != 0 &&
+            (mods & (AltTabHook.ModAlt | AltTabHook.ModWin)) == 0)
+        {
+            if (e.KeyCode == Keys.Z)
+            {
+                if ((mods & AltTabHook.ModShift) != 0) RedoLayout(); else UndoLayout();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                return;
+            }
+            if (e.KeyCode == Keys.Y)
+            {
+                RedoLayout();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                return;
+            }
+        }
         base.OnKeyDown(e);
     }
 
@@ -2253,6 +2352,8 @@ internal sealed partial class OverlayForm : Form
         };
         menu.Items.Add("Switch to", null, (_, _) => BeginCommit(hit));
         menu.Items.Add("Minimize", null, (_, _) => NativeMethods.ShowWindow(it.Hwnd, NativeMethods.SW_MINIMIZE));
+        if (!it.IsOtherDesktop)
+            menu.Items.Add("Snap to grid", null, (_, _) => SnapTileToGrid(it));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(it.StackCount > 1 ? "Close newest" : "Close", null, (_, _) => CloseTile(it));
         if (it.StackCount > 1)
@@ -2297,18 +2398,21 @@ internal sealed partial class OverlayForm : Form
 
             if (_warmup > 0f) _warmup -= dt;
             _captureT += dt;
+            bool batterySaver = AppTheme.BatterySaver && IsOnBattery();
+            float captureFps = batterySaver ? 10f : 30f;
             if (_committing)
             {
 
             }
             else if (_camera.IsAnimating)
             {
-                if (_warmup > 0f) _captures?.UpdateStaggered(2);
+                if (_warmup > 0f && !batterySaver) _captures?.UpdateStaggered(2);
             }
-            else if (_captureT >= 1f / 30f)
+            else if (_captureT >= 1f / captureFps)
             {
                 // Live previews at 30 fps while the camera is idle: halves capture texture
-                // copies and GPU readback with no visible loss for static windows.
+                // copies and GPU readback with no visible loss for static windows. Battery saver
+                // cuts this to 10 fps while on battery.
                 _captureT = 0f;
                 _captures?.Update();
             }
@@ -2490,6 +2594,7 @@ internal sealed partial class OverlayForm : Form
         _tileDrag = hit;
         _tileDragMoved = false;
         _tileDragClickable = clickable;
+        _dragBefore = LayoutOps.Snapshot(_items);
         _items[hit].Sliding = false;
         _selected = hit;
         _lastMouse = _tileDownMouse = at;
@@ -2563,14 +2668,22 @@ internal sealed partial class OverlayForm : Form
             _tileDragMoved = true;
             _drillOnClick = -1;
             var worldDelta = new Vector2(e.X - dragFrom.X, e.Y - dragFrom.Y) / _camera.Zoom;
+            bool gridSnap = (ModifierKeys & Keys.Control) != 0;
             if (_dragCluster != null)
             {
+                if (gridSnap)
+                {
+                    WindowItem anchor = _dragCluster.First();
+                    Vector2 snapped = LayoutOps.Snap(anchor.WorldPos + worldDelta);
+                    worldDelta = snapped - anchor.WorldPos;
+                }
                 foreach (var m in _dragCluster) { m.WorldPos += worldDelta; Remember(m); }
             }
             else
             {
                 WindowItem moved = _items[_tileDrag];
-                moved.WorldPos += worldDelta;
+                Vector2 desired = moved.WorldPos + worldDelta;
+                moved.WorldPos = gridSnap ? LayoutOps.Snap(desired) : desired;
                 Remember(moved);
                 UpdateSnapTarget();
             }
@@ -2662,6 +2775,7 @@ internal sealed partial class OverlayForm : Form
                 _dragCluster = null;
                 _drillOnClick = -1;
                 _snapTarget = -1;
+                _dragBefore = null;
                 UpdateHover(e.Location);
                 if (_hoverClose && _hoverIndex >= 0 && _hoverIndex < _items.Count)
                 {
@@ -2677,6 +2791,7 @@ internal sealed partial class OverlayForm : Form
                 string appKey = _items[_drillOnClick].AppKey;
                 _tileDrag = -1; _dragCluster = null; _drillOnClick = -1;
                 _tileDragClickable = false; _tileDragMoved = false;
+                _dragBefore = null;
                 EnterDrill(appKey);
                 return;
             }
@@ -2692,6 +2807,7 @@ internal sealed partial class OverlayForm : Form
                 BumpMru(a.Hwnd); BumpMru(b.Hwnd);
                 _snapTarget = -1; _tileDrag = -1; _dragCluster = null; _drillOnClick = -1;
                 _tileDragClickable = false; _tileDragMoved = false;
+                _dragBefore = null;
                 _savedZoom = _camera.Zoom;
                 WindowTiling.SnapSideBySide(left, right, Handle);
                 HideOverlay();
@@ -2727,6 +2843,9 @@ internal sealed partial class OverlayForm : Form
                 }
             }
             foreach (var it in _items) Remember(it);
+            if (_dragBefore != null)
+                _layoutHistory.Push(_dragBefore, LayoutOps.Snapshot(_items));
+            _dragBefore = null;
             _tileDrag = -1;
             _tileDragClickable = false;
             _tileDragMoved = false;

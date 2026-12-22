@@ -29,9 +29,10 @@ previews, then switch, stack, arrange, annotate, and snap them however you want.
 - **Other virtual desktops on the canvas.** Windows on other virtual desktops appear in labelled
   groups to the right of the current canvas; select one and press Enter to switch desktop and
   activate it.
-- **Built-in auto-update.** Checks GitHub Releases, downloads `LaptopedWM.exe`, verifies the
-  release SHA-256 checksum, and relaunches into the new version. The prompt is brought to the
-  foreground even when the canvas is hidden, and the tray menu has **Check for updates…**.
+- **Built-in auto-update.** Checks GitHub Releases, verifies SHA-256, shows release notes, can
+  skip a version, and rolls back to the previous exe if the new build fails to start. The prompt
+  is brought to the foreground even when the canvas is hidden; the tray menu has **Check for
+  updates…**.
 - **Reliable exit and upgrades.** Tray **Exit** hides the overlay first, restores touchpad
   settings, saves state, and terminates the process immediately, releasing the single-instance
   lock. The installer stops any running installed or portable `LaptopedWM.exe` before replacing
@@ -124,9 +125,11 @@ reusing shelf coordinates.
 Windows on a non-current desktop are cloaked by DWM, so Windows
 Graphics Capture cannot stream them live; snapshots are stored per desktop + app (so the same app
 on two desktops never shows the other window's preview), then the app icon and title when no
-snapshot exists. Move a window to the current desktop once and it will have a fresh snapshot the
-next time you leave it behind. Bookmark preview cards use a fully-readied live frame, or the
-stored per-desktop snapshot while a capture is warming up/rebuilding, so they do not flash black.
+snapshot exists. Snapshots refresh for a window whenever it becomes foreground, including after
+a virtual-desktop switch. Move a window to the current desktop once and it will have a fresh
+snapshot the next time you leave it behind. Bookmark preview cards use a fully-readied live
+frame, or the stored per-desktop snapshot while a capture is warming up/rebuilding, so they do
+not flash black.
 
 ### In-overlay keyboard shortcuts
 
@@ -135,8 +138,11 @@ The legacy alternate keys (`Home`, `M`, `Z`, numpad `+`/`-`/`0`/digits) keep wor
 the primary binding is still at its default.
 
 **Mouse:** drag a tile to move it; on release it settles into the nearest free spot so tiles do
-not overlap. Hold `Shift` while dragging to move a connected cluster together (`Alt+drag` and
-`middle-drag` still work too). Click a tile to switch to it. Drag empty canvas to pan.
+not overlap. Hold `Ctrl` while dragging to snap the tile to the 40-unit grid. Hold `Shift` while
+dragging to move a connected cluster together (`Alt+drag` and `middle-drag` still work too).
+Right-click a tile for **Snap to grid**, or right-click empty canvas for **Snap all tiles to
+grid**. `Ctrl+Z` undoes a move and `Ctrl+Y` / `Ctrl+Shift+Z` redoes it. Click a tile to switch to
+it. Drag empty canvas to pan.
 
 | Key | Action |
 | --- | --- |
@@ -151,6 +157,8 @@ not overlap. Hold `Shift` while dragging to move a connected cluster together (`
 | `M` / `F` | Focus-fill the selected window |
 | `C` | Center the selected window |
 | `R` | Rearrange all tiles |
+| `Ctrl+Z` | Undo last tile move / snap / rearrange |
+| `Ctrl+Y` / `Ctrl+Shift+Z` | Redo tile layout change |
 | `Enter` / click | Switch to the selected window |
 | `Esc` | Close the overlay / leave drill-down / cancel |
 | `F12` / `PrintScreen` | Save a screenshot to `Pictures\LaptopedWM` |
@@ -175,6 +183,7 @@ not overlap. Hold `Shift` while dragging to move a connected cluster together (`
 - Downscale previews when many apps are open (on by default)
 - Downscale above N apps (2–30, default 8)
 - Preview scale (25–100%, default 50%)
+- Battery saver (slower previews) — opt-in; cuts live captures to 10 fps while running on battery
 
 **Settings → Customize → System** also has **Create desktop shortcut**, which creates (or
 refreshes) `LaptopedWM.lnk` on your Desktop.
@@ -196,6 +205,8 @@ Right-click the LaptopedWM tray icon:
   tray/input hooks stay resident.
 - While open, redraw is capped at ~60 fps even on 120/144 Hz displays, and idle live-window
   captures refresh at 30 fps instead of 60 fps.
+- With **Battery saver** enabled, live captures drop to 10 fps while Windows reports the laptop
+  is running on battery; plugging in restores 30 fps automatically.
 - When preview downscaling is enabled, captures above the app-count threshold render into
   smaller GPU textures (the latest full-resolution capture frame is still used for black-frame
   detection), reducing preview memory and bandwidth at the cost of some sharpness.
@@ -235,8 +246,17 @@ The application needs to run as an administrator because it hooks global input.
 installed, optionally Authenticode-signs both PE files, and writes `dist\SHA256SUMS.txt`:
 
 ```powershell
-.\scripts\release.ps1 -Version 1.6.0
+.\scripts\release.ps1 -Version 1.7.0
 ```
+
+The same build runs automatically on pushed `v*` tags through
+[`.github/workflows/release.yml`](<.github/workflows/release.yml>): it runs the tests, builds the
+artifacts (plus Inno Setup), optionally signs them, uploads workflow artifacts, and creates a
+**draft** GitHub release. GitHub Actions is free for public repositories. Code signing is the
+part that costs money: trusted OV/EV certificates typically run roughly $200–$500/year, while
+Azure Trusted Signing / Artifact Signing is about $9.99/month for 5,000 signatures (eligibility
+varies by country; individual enrollment may not be available everywhere). Without signing
+secrets the workflow still succeeds with unsigned artifacts and a warning.
 
 To sign the exe and installer, point the script at a real OV/EV code-signing certificate (the
 password is read only from the environment, never printed):
@@ -244,7 +264,7 @@ password is read only from the environment, never printed):
 ```powershell
 $env:SIGN_PFX_PATH = 'C:\certs\laptoped-codesign.pfx'
 $env:SIGN_PFX_PASSWORD = '<from your secret store>'
-.\scripts\release.ps1 -Version 1.6.0 -RequireSignature
+.\scripts\release.ps1 -Version 1.7.0 -RequireSignature
 ```
 
 Alternatively set `SIGN_CERT_THUMBPRINT` for a certificate already installed in the Windows
@@ -255,9 +275,11 @@ prints a prominent unsigned warning.
 
 Release assets for the in-app updater are `LaptopedWM.exe` and `SHA256SUMS.txt` (the updater
 requires a matching checksum line for the exe). The zip and installer are for manual downloads.
-The running app's auto-updater checks the latest GitHub release on startup and offers to install
-a newer version; the downloaded exe verifies its SHA-256 before replacing the current exe via a
-short-lived helper process and restarting.
+The running app's auto-updater checks the latest GitHub release on startup, shows release notes,
+and offers Install / Skip this version / Later / Download page. The downloaded exe verifies its
+SHA-256, backs up the previous exe to `LaptopedWM.exe.bak`, replaces the target with a helper,
+and waits for the new instance to signal successful startup; otherwise it kills the new process
+and restores the backup automatically.
 
 ## Technical details
 
@@ -276,6 +298,8 @@ Laptop input adds:
 - `Core/UpdateChecker.cs` + `Core/UpdateInstaller.cs` — GitHub release feed, verified download,
   helper-based self-replace, and restart.
 - `Core/ShortcutResolver.cs` + `Core/Theme.cs` — configurable shortcut bindings and gesture toggles.
+- `Core/LayoutHistory.cs` — grid-snap helper and undo/redo layout history.
+- `.github/workflows/release.yml` — tested, optionally signed draft releases on `v*` tags.
 - `Core/DesktopShelf.cs` + `WindowScanner.ScanOtherDesktops` — cross-desktop preview groups and
   layout; `Renderer.DrawDesktopLabels` draws the group headings.
 - `Core/ViewStateStore.cs` — persisted bookmark positions in `%APPDATA%\LaptopedWM\viewstate.json`.

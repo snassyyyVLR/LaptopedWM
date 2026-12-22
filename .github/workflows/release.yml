@@ -1,0 +1,150 @@
+name: Release
+
+# Builds, tests, optionally signs and packages LaptopedWM on a Windows runner,
+# then creates a DRAFT GitHub release with the four release assets.
+#
+# Trigger: push a version tag such as v1.6.7
+#   git tag v1.6.7 && git push origin v1.6.7
+# workflow_dispatch is also enabled; select a v* tag as the ref when running it.
+#
+# Optional signing secrets (both PFX secrets together, or the thumbprint):
+#   SIGN_PFX_BASE64      Base64-encoded code-signing PFX (.pfx bytes -> base64, single line)
+#   SIGN_PFX_PASSWORD    Password for that PFX (read by scripts\release.ps1 from SIGN_PFX_PASSWORD)
+#   SIGN_CERT_THUMBPRINT SHA-1 thumbprint of a certificate already installed on the runner (rare)
+# With none of these set, the release is built unsigned and scripts\release.ps1 prints its warning.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and draft release
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Derive version from tag
+        shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ref = $env:REF_NAME
+          if ($ref -notmatch '^v(\d+\.\d+\.\d+([-.+][0-9A-Za-z.-]+)?)$') {
+            throw "Ref '$ref' is not a release tag of the form v<major>.<minor>.<patch> (for example v1.6.7). Push a v* tag, or run this workflow on a tag ref."
+          }
+          $version = $Matches[1]
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Release version: $version (tag v$version)"
+
+      - name: Run tests
+        shell: pwsh
+        run: dotnet test Tests\LaptopedWM.Tests.csproj -c Release --nologo
+
+      - name: Prepare code signing (optional)
+        id: signing
+        shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+          SIGN_CERT_THUMBPRINT: ${{ secrets.SIGN_CERT_THUMBPRINT }}
+        run: |
+          $pfxPath = ''
+          $thumbprint = ''
+          if (-not [string]::IsNullOrWhiteSpace($env:SIGN_PFX_BASE64)) {
+            if ([string]::IsNullOrWhiteSpace($env:SIGN_PFX_PASSWORD)) {
+              throw 'SIGN_PFX_BASE64 is set but SIGN_PFX_PASSWORD is empty. Configure both signing secrets, or neither.'
+            }
+            $pfxPath = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+            $bytes = [System.Convert]::FromBase64String($env:SIGN_PFX_BASE64.Trim())
+            [System.IO.File]::WriteAllBytes($pfxPath, $bytes)
+            Write-Host "Code signing: PFX decoded to $pfxPath; password is provided to release.ps1 from the secret."
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:SIGN_CERT_THUMBPRINT)) {
+            $thumbprint = $env:SIGN_CERT_THUMBPRINT.Trim()
+            Write-Host 'Code signing: using a pre-installed certificate thumbprint.'
+          } else {
+            Write-Host 'Code signing: no signing secrets configured; release.ps1 will build unsigned artifacts and print its warning.'
+          }
+          "pfx_path=$pfxPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "thumbprint=$thumbprint" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build release
+        shell: pwsh
+        env:
+          SIGN_PFX_PATH: ${{ steps.signing.outputs.pfx_path }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+          SIGN_CERT_THUMBPRINT: ${{ steps.signing.outputs.thumbprint }}
+        run: |
+          $version = $env:VERSION
+          & .\scripts\release.ps1 -Version $version
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $assets = @(
+            'dist\LaptopedWM.exe',
+            'dist\LaptopedWMSetup.exe',
+            "dist\LaptopedWM-v$version-win-x64.zip",
+            'dist\SHA256SUMS.txt'
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {
+              throw "Expected release asset is missing: $asset"
+            }
+            Write-Host "Release asset present: $asset ($([math]::Round((Get-Item -LiteralPath $asset).Length / 1MB, 2)) MB)"
+          }
+
+      - name: Remove decoded signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+          if (Test-Path -LiteralPath $pfxPath) {
+            Remove-Item -LiteralPath $pfxPath -Force
+            Write-Host 'Removed decoded signing certificate from RUNNER_TEMP.'
+          }
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LaptopedWM-v${{ env.VERSION }}
+          path: |
+            dist/LaptopedWM.exe
+            dist/LaptopedWMSetup.exe
+            dist/LaptopedWM-v${{ env.VERSION }}-win-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Create draft GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:VERSION
+          $tag = "v$version"
+          $assets = @(
+            'dist/LaptopedWM.exe',
+            'dist/LaptopedWMSetup.exe',
+            "dist/LaptopedWM-v$version-win-x64.zip",
+            'dist/SHA256SUMS.txt'
+          )
+          gh release create $tag @assets --draft --title "LaptopedWM v$version" --generate-notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release view $tag --json name,isDraft,url,assets --jq '{name: .name, isDraft: .isDraft, url: .url, assets: [.assets[].name]}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

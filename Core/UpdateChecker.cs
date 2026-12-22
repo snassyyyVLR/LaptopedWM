@@ -27,10 +27,57 @@ internal static class UpdateChecker
     private static readonly string Dir =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LaptopedWM");
     private static readonly string OptOutPath = Path.Combine(Dir, "updates-disabled");
+    private static readonly string SkippedPath = Path.Combine(Dir, "skipped-update.txt");
 
     public static string ReleasesUrl => $"https://github.com/{Repo}/releases/latest";
 
     public static bool OptedOut => File.Exists(OptOutPath);
+
+    /// <summary>The release tag the user chose to skip, or null when none is stored.</summary>
+    public static string? SkippedTag => ReadSkippedTag(SkippedPath);
+
+    /// <summary>Remembers <paramref name="tag"/> so automatic checks stop offering it. Empty clears it.</summary>
+    public static void SkipTag(string? tag) => WriteSkippedTag(SkippedPath, tag);
+
+    public static bool IsSkipped(string? tag) => IsSkippedTag(ReadSkippedTag(SkippedPath), tag);
+
+    internal static string? ReadSkippedTag(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            string tag = File.ReadAllText(path).Trim().TrimStart('\uFEFF').Trim();
+            return tag.Length == 0 ? null : tag;
+        }
+        catch (Exception ex)
+        {
+            Log.Ex("UpdateChecker.ReadSkippedTag", ex);
+            return null;
+        }
+    }
+
+    internal static void WriteSkippedTag(string path, string? tag)
+    {
+        try
+        {
+            string trimmed = tag?.Trim() ?? "";
+            if (trimmed.Length == 0)
+            {
+                if (File.Exists(path)) File.Delete(path);
+                return;
+            }
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(path, trimmed);
+        }
+        catch (Exception ex) { Log.Ex("UpdateChecker.WriteSkippedTag", ex); }
+    }
+
+    internal static bool IsSkippedTag(string? skippedTag, string? tag)
+    {
+        if (string.IsNullOrWhiteSpace(skippedTag) || string.IsNullOrWhiteSpace(tag)) return false;
+        return string.Equals(skippedTag.Trim(), tag.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
 
     public static void DisableForever()
     {
@@ -51,8 +98,12 @@ internal static class UpdateChecker
         }
     }
 
-    /// <summary>Fetches the latest GitHub release and returns it if it is newer and ships an exe asset.</summary>
-    public static async Task<UpdateInfo?> GetUpdateAsync(bool ignoreOptOut = false)
+    /// <summary>
+    /// Fetches the latest GitHub release and returns it if it is newer and ships an exe asset.
+    /// Automatic checks (both flags false) return null when the user opted out or skipped this tag;
+    /// manual checks pass both true.
+    /// </summary>
+    public static async Task<UpdateInfo?> GetUpdateAsync(bool ignoreOptOut = false, bool ignoreSkipped = false)
     {
         if (OptedOut && !ignoreOptOut)
         {
@@ -64,7 +115,13 @@ internal static class UpdateChecker
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
             http.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
             string json = await http.GetStringAsync($"https://api.github.com/repos/{Repo}/releases/latest");
-            return ParseLatestRelease(json, Current);
+            UpdateInfo? info = ParseLatestRelease(json, Current);
+            if (info != null && !ignoreSkipped && IsSkipped(info.Tag))
+            {
+                Log.Write($"UpdateChecker: automatic update check skipped (version {info.Tag} skipped by user)");
+                return null;
+            }
+            return info;
         }
         catch (Exception ex)
         {

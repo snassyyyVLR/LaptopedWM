@@ -111,6 +111,17 @@ internal static class WindowScanner
         return results;
     }
 
+    public static string AppKeyForWindow(IntPtr hwnd) => $"{ProcessNameOf(hwnd)}|{GetClass(hwnd)}";
+
+    /// <summary>Per-desktop snapshot key for an arbitrary window (used when refreshing the
+    /// foreground window's snapshot after a desktop switch or app focus change).</summary>
+    public static string SnapshotKeyForWindow(IntPtr hwnd)
+    {
+        string appKey = AppKeyForWindow(hwnd);
+        Guid? desktop = VirtualDesktop.GetWindowDesktopId(hwnd) ?? VirtualDesktop.ReadDesktopOrder().current;
+        return desktop.HasValue ? $"{desktop.Value:N}|{appKey}" : appKey;
+    }
+
     private static string ProcessNameOf(IntPtr hWnd)
     {
         try

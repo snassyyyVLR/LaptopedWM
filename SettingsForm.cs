@@ -245,9 +245,10 @@ internal sealed class SettingsForm : Form, IMessageFilter
         Toggle("Downscale previews (many apps)", () => _theme.DownscalePreviews, v => _theme.DownscalePreviews = v, ref y);
         Slider("Downscale above N apps", 2, 30, () => _theme.PreviewDownscaleThreshold, v => _theme.PreviewDownscaleThreshold = v, ref y);
         Slider("Preview scale (%)", 25, 100, () => _theme.PreviewDownscalePercent, v => _theme.PreviewDownscalePercent = v, ref y);
+        Toggle("Battery saver (slower previews)", () => _theme.BatterySaver, v => _theme.BatterySaver = v, ref y);
         _content.Controls.Add(new Label
         {
-            Text = "Previews are captured at a lower resolution while more than N apps are open.",
+            Text = "Previews are captured at a lower resolution while more than N apps are open. Battery saver cuts live capture to 10 fps while on battery.",
             Left = 22,
             Top = y - 6,
             Width = Cw,
@@ -460,6 +461,7 @@ internal sealed class SettingsForm : Form, IMessageFilter
         _theme.DownscalePreviews = d.DownscalePreviews;
         _theme.PreviewDownscaleThreshold = d.PreviewDownscaleThreshold;
         _theme.PreviewDownscalePercent = d.PreviewDownscalePercent;
+        _theme.BatterySaver = d.BatterySaver;
         _theme.ResetShortcuts();
         Emit();
         Build();
