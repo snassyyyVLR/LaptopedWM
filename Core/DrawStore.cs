@@ -23,7 +23,7 @@ internal static class DrawStore
         try
         {
             Directory.CreateDirectory(Dir);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(strokes));
+            AtomicFile.WriteAllText(FilePath, JsonSerializer.Serialize(strokes));
         }
         catch (Exception ex) { Log.Ex("DrawStore.Save", ex); }
     }

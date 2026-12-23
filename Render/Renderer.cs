@@ -54,6 +54,20 @@ internal sealed class Renderer : IDisposable
     private readonly Dictionary<string, ID2D1Bitmap?> _pathIcons = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, IDWriteTextFormat> _widgetFormats = new();
 
+    // Cached label layouts (workspace/desktop/battery) and rounded-rect clip geometries.
+    // Both are bounded: overflowing clears the cache instead of growing without limit.
+    private const int MaxLabelLayouts = 64;
+    private const int MaxRoundGeos = 64;
+    private readonly Dictionary<string, (IDWriteTextLayout layout, float width, float height)> _labelLayouts =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<(float w, float h, float rx, float ry), ID2D1RoundedRectangleGeometry> _roundGeos = new();
+
+    // Dot-grid tile geometry cache: one path holds up to DotTileDots x DotTileDots dots.
+    private const int DotTileDots = 16;
+    private const float CircleBezierKappa = 0.55228475f;
+    private readonly Dictionary<(int cols, int rows), ID2D1PathGeometry> _dotTileGeos = new();
+    private float _dotTileSpacing = -1f, _dotTileRadius = -1f;
+
     public const int ToolButtonCount = 8;
     private const float BtnSize = 46f, BtnGap = 9f;
     private readonly Vector2[] _btnSpring = new Vector2[ToolButtonCount + 1];
@@ -70,6 +84,25 @@ internal sealed class Renderer : IDisposable
 
     private readonly Dictionary<string, Vector2> _hoverSprings = new();
     private float[] _lifts = Array.Empty<float>();
+    // Reused every frame by StepHoverSprings so the hot path allocates no set/list.
+    private readonly HashSet<string> _liveSpringKeys = new(StringComparer.Ordinal);
+    private readonly List<string> _deadSpringKeys = new();
+
+    // Device-removal state: Render defers frames while lost, TryRecoverDevice rebuilds once
+    // per throttle window and both transitions are logged once (no per-frame spam).
+    private const int DxgiErrorDeviceRemoved = unchecked((int)0x887A0005);
+    private const int DxgiErrorDeviceHung = unchecked((int)0x887A0006);
+    private const int DxgiErrorDeviceReset = unchecked((int)0x887A0007);
+    private const int DxgiErrorDriverInternalError = unchecked((int)0x887A0020);
+    private const int D2DErrRecreateTarget = unchecked((int)0x8899000C);
+    private const long RecoverThrottleMs = 1500;
+    private bool _deviceLost;
+    private long _nextRecoverTick;
+    private bool _recoverFailureLogged;
+
+    public bool DeviceLost => _deviceLost;
+    public event Action? OnDeviceLost;
+    public event Action? OnDeviceRecovered;
 
     public ID3D11Device D3DDevice => _d3dDevice;
     public ID3D11DeviceContext D3DContext => _d3dContext;
@@ -83,6 +116,34 @@ internal sealed class Renderer : IDisposable
 
     public System.Drawing.RectangleF ArrowRect =>
     new(_width - 52f, (_safeTop + (_height - _safeBottom)) * 0.5f - 32f, 34f, 64f);
+
+    /// <summary>Arrow tab plus its on-canvas "Settings" label.</summary>
+    public System.Drawing.RectangleF SettingsHitRect
+    {
+        get
+        {
+            var a = ArrowRect;
+            return new System.Drawing.RectangleF(a.X - 88f, a.Y, a.Width + 88f, a.Height);
+        }
+    }
+
+    // Set by OverlayForm; keeps the Render parameter list from growing again.
+    public bool ShowCheatsheet { get; set; }
+    public bool ShowTutorial { get; set; }
+    public int TutorialStep { get; set; }
+    public bool TutorialSkipHover { get; set; }
+
+    private static readonly string[] CheatsheetLines =
+    {
+        "3-finger swipe left / right — switch windows",
+        "3-finger swipe up — overview · down — home / Show Desktop",
+        "3-finger tap — center window · 3-finger pinch — zoom",
+        "4-finger swipe left / right — focus nearest window",
+        "4-finger swipe up / down — open overview when closed",
+        "4-finger pinch in / out — overview / home · tap — overview",
+        "Click or Enter — switch · Esc — close overlay",
+        "Drag tiles to arrange · Ctrl+drag snaps · Ctrl+Z undo",
+    };
 
     public Renderer(IntPtr hwnd, int width, int height, Theme theme)
     {
@@ -220,6 +281,8 @@ internal sealed class Renderer : IDisposable
     public void ApplyTheme(Theme theme)
     {
         _theme = theme;
+        // While lost, brushes are rebuilt with the current theme inside TryRecoverDevice.
+        if (_deviceLost) return;
         BuildThemeBrushes();
     }
 
@@ -230,6 +293,8 @@ internal sealed class Renderer : IDisposable
         if (width == _width && height == _height) return;
         _width = width;
         _height = height;
+        // The swap chain is recreated at the current size when the device recovers.
+        if (_deviceLost) return;
 
         _d2d.Target = null;
         _target?.Dispose();
@@ -397,89 +462,240 @@ internal sealed class Renderer : IDisposable
         int hoverBookmarkSlot = -1, IReadOnlyList<Widget>? widgets = null, int hoverWidgetIndex = -1,
         MediaWidgetService? media = null)
     {
+        if (_deviceLost)
+        {
+            TryRecoverDevice();
+            if (_deviceLost) return;
+        }
+
         StepHoverSprings(items, hoverIndex, commitFade, dt);
         if (draw != null) StepButtonSprings(draw, dt);
 
-        _d2d.BeginDraw();
-        _d2d.Transform = Matrix3x2.Identity;
-        _d2d.Clear(Theme.ToColor4(_theme.Background));
-
-        if (_theme.UseWallpaper && wallpaper != null)
-            DrawWallpaper(wallpaper);
-
-        if (_theme.ShowDots)
-            DrawDotGrid(camera, (1f - commitFade * 0.9f) * globalOpacity);
-
-        _d2d.Transform = camera.WorldMatrix;
-        float otherOpacity = (1f - commitFade) * globalOpacity;
-
-        if (draw?.Strokes != null && (draw.Strokes.Count > 0 || draw.InProgress != null))
-            DrawStrokesWorld(draw.Strokes, draw.InProgress, camera.Zoom, otherOpacity);
-
-        Dictionary<string, int>? wsTint = null;
-        if (workspaces != null && workspaces.Count > 0)
+        try
         {
-            wsTint = new(StringComparer.Ordinal);
-            foreach (var ws in workspaces)
-                foreach (var m in ws.Members) wsTint[m] = ws.Tint;
-            DrawWorkspaceLinks(workspaces, items, ghosts, otherOpacity, camera.Zoom);
-        }
-        if (ghosts != null && ghosts.Count > 0)
-            DrawGhosts(ghosts, camera.Zoom, otherOpacity);
+            _d2d.BeginDraw();
+            _d2d.Transform = Matrix3x2.Identity;
+            _d2d.Clear(Theme.ToColor4(_theme.Background));
 
-        int highlightIndex = hoverIndex >= 0 ? hoverIndex : selectedIndex;
-        for (int i = 0; i < items.Count; i++)
-            if (i != selectedIndex)
+            if (_theme.UseWallpaper && wallpaper != null)
+                DrawWallpaper(wallpaper);
+
+            if (_theme.ShowDots)
+                DrawDotGrid(camera, (1f - commitFade * 0.9f) * globalOpacity);
+
+            _d2d.Transform = camera.WorldMatrix;
+            float otherOpacity = (1f - commitFade) * globalOpacity;
+
+            if (draw?.Strokes != null && (draw.Strokes.Count > 0 || draw.InProgress != null))
+                DrawStrokesWorld(draw.Strokes, draw.InProgress, camera.Zoom, otherOpacity);
+
+            Dictionary<string, int>? wsTint = null;
+            if (workspaces != null && workspaces.Count > 0)
             {
-                int tintRgb = -1; float tintA = 0f;
-                if (wsTint != null && wsTint.TryGetValue(items[i].AppKey, out var tc)) { tintRgb = tc; tintA = 0.16f * tintFade; }
-                DrawTile(items[i], i == highlightIndex, camera.Zoom, bitmapProvider(items[i].Hwnd), otherOpacity, Fade(items[i].Hwnd), _lifts[i], 1f, 1f, tintRgb, tintA);
+                wsTint = new(StringComparer.Ordinal);
+                foreach (var ws in workspaces)
+                    foreach (var m in ws.Members) wsTint[m] = ws.Tint;
+                DrawWorkspaceLinks(workspaces, items, ghosts, otherOpacity, camera.Zoom);
             }
-        if (selectedIndex >= 0 && selectedIndex < items.Count)
-        {
+            if (ghosts != null && ghosts.Count > 0)
+                DrawGhosts(ghosts, camera.Zoom, otherOpacity);
 
-            float ct = Math.Clamp(commitFade / 0.55f, 0f, 1f);
-            float highlightFade = 1f - (ct * ct * (3f - 2f * ct));
-            float cc = Math.Clamp(commitFade / 0.9f, 0f, 1f);
-            float cornerScale = 1f - (cc * cc * (3f - 2f * cc));
-            float selLift = _lifts[selectedIndex] + (1f - _lifts[selectedIndex]) * commitFade;
-            int stint = -1; float stintA = 0f;
-            if (wsTint != null && wsTint.TryGetValue(items[selectedIndex].AppKey, out var sc)) { stint = sc; stintA = 0.16f * tintFade * (1f - commitFade); }
-            DrawTile(items[selectedIndex], selectedIndex == highlightIndex, camera.Zoom, bitmapProvider(items[selectedIndex].Hwnd), globalOpacity, Fade(items[selectedIndex].Hwnd), selLift, highlightFade, cornerScale, stint, stintA);
+            int highlightIndex = hoverIndex >= 0 ? hoverIndex : selectedIndex;
+            for (int i = 0; i < items.Count; i++)
+                if (i != selectedIndex)
+                {
+                    int tintRgb = -1; float tintA = 0f;
+                    if (wsTint != null && wsTint.TryGetValue(items[i].AppKey, out var tc)) { tintRgb = tc; tintA = 0.16f * tintFade; }
+                    DrawTile(items[i], i == highlightIndex, camera.Zoom, bitmapProvider(items[i].Hwnd), otherOpacity, Fade(items[i].Hwnd), _lifts[i], 1f, 1f, tintRgb, tintA);
+                }
+            if (selectedIndex >= 0 && selectedIndex < items.Count)
+            {
+
+                float ct = Math.Clamp(commitFade / 0.55f, 0f, 1f);
+                float highlightFade = 1f - (ct * ct * (3f - 2f * ct));
+                float cc = Math.Clamp(commitFade / 0.9f, 0f, 1f);
+                float cornerScale = 1f - (cc * cc * (3f - 2f * cc));
+                float selLift = _lifts[selectedIndex] + (1f - _lifts[selectedIndex]) * commitFade;
+                int stint = -1; float stintA = 0f;
+                if (wsTint != null && wsTint.TryGetValue(items[selectedIndex].AppKey, out var sc)) { stint = sc; stintA = 0.16f * tintFade * (1f - commitFade); }
+                DrawTile(items[selectedIndex], selectedIndex == highlightIndex, camera.Zoom, bitmapProvider(items[selectedIndex].Hwnd), globalOpacity, Fade(items[selectedIndex].Hwnd), selLift, highlightFade, cornerScale, stint, stintA);
+            }
+
+            if (snapTargetIndex >= 0 && snapTargetIndex < items.Count)
+                DrawSnapTarget(items[snapTargetIndex], camera.Zoom, otherOpacity);
+
+            if (connectFrom.HasValue && connectTo.HasValue)
+            {
+                SetDyn(Theme.Rgb(150, 160, 178), 0.85f * globalOpacity);
+                _d2d.DrawLine(connectFrom.Value, connectTo.Value, _dyn, 3f / MathF.Max(camera.Zoom, 0.01f), _roundStroke);
+            }
+
+            if (widgets != null && widgets.Count > 0)
+                DrawWidgetsWorld(camera, widgets, hoverWidgetIndex, otherOpacity, media);
+
+            if (pins != null && pins.Count > 0)
+                DrawPinsWorld(camera, pins, editingPinId, resizePinId, CaretOn(), otherOpacity);
+
+            _d2d.Transform = Matrix3x2.Identity;
+            DrawAlignmentGuides(camera, (1f - commitFade) * globalOpacity);
+            if (workspaces != null && workspaces.Count > 0)
+                DrawWorkspaceLabels(camera, workspaces, items, ghosts, (1f - commitFade) * globalOpacity);
+            DrawDesktopLabels(camera, items, (1f - commitFade) * globalOpacity);
+            DrawTileChrome(camera, items, hoverIndex, hoverClose, (1f - commitFade) * globalOpacity);
+            if (pins != null && pins.Count > 0)
+                DrawPinChrome(camera, pins, hoverPinIndex, hoverPinClose, (1f - commitFade) * globalOpacity);
+            DrawOverlayText(items, selectedIndex, (1f - commitFade) * globalOpacity);
+            DrawBatterySaverIndicator((1f - commitFade) * globalOpacity);
+            DrawBookmarkBar(bookmarkCards, items, bitmapProvider, hoverBookmarkSlot, (1f - commitFade) * globalOpacity);
+            float hudOpacity = (1f - commitFade) * globalOpacity;
+            DrawArrow(hudOpacity);
+            if (ShowCheatsheet)
+                DrawHelpCard("Gestures", CheatsheetLines, "? or Esc to close", hudOpacity);
+            else if (ShowTutorial)
+                DrawTutorialCard(TutorialStep, TutorialSkipHover, hudOpacity);
+            if (draw != null) DrawToolbar(draw, (1f - commitFade) * globalOpacity);
+
+            var endResult = _d2d.EndDraw();
+            if (IsDeviceLostCode(endResult.Code))
+            {
+                HandleDeviceLost(endResult.Code, "EndDraw");
+                return;
+            }
+            if (_pendingShot != null) { TrySaveScreenshot(_pendingShot); _pendingShot = null; }
+            var presentResult = _swapChain.Present(1, PresentFlags.None);
+            if (IsDeviceLostCode(presentResult.Code))
+                HandleDeviceLost(presentResult.Code, "Present");
+        }
+        catch (Exception ex) when (IsDeviceLostException(ex))
+        {
+            HandleDeviceLost(ex.HResult, "Render");
+        }
+    }
+
+    private static bool IsDeviceLostCode(int hr) =>
+        hr == DxgiErrorDeviceRemoved || hr == DxgiErrorDeviceHung || hr == DxgiErrorDeviceReset ||
+        hr == DxgiErrorDriverInternalError || hr == D2DErrRecreateTarget;
+
+    private static bool IsDeviceLostException(Exception ex) =>
+        IsDeviceLostCode(ex is SharpGen.Runtime.SharpGenException sge ? sge.ResultCode.Code : ex.HResult);
+
+    private void HandleDeviceLost(int hr, string stage)
+    {
+        if (_deviceLost) return;
+        _deviceLost = true;
+        _nextRecoverTick = 0; // first recovery attempt runs on the next frame
+        Core.Log.Write($"Renderer device lost ({stage}, 0x{hr:X8}); deferring frames until recovery");
+        try { OnDeviceLost?.Invoke(); }
+        catch (Exception ex) { Core.Log.Ex("Renderer.OnDeviceLost", ex); }
+    }
+
+    /// <summary>
+    /// Rebuilds the D3D device, swap chain and device-dependent D2D resources after
+    /// DXGI_ERROR_DEVICE_REMOVED/HUNG. Throttled and safe to call every frame; returns true
+    /// once the renderer has a live device again (also true if it never lost one). The host
+    /// must rebuild anything bound to the old device (CaptureManager) when OnDeviceRecovered fires.
+    /// </summary>
+    public bool TryRecoverDevice()
+    {
+        if (!_deviceLost) return true;
+        long now = Environment.TickCount64;
+        if (now < _nextRecoverTick) return false;
+        _nextRecoverTick = now + RecoverThrottleMs;
+
+        ReleaseDeviceResources();
+        try
+        {
+            CreateDeviceResources();
+        }
+        catch (Exception ex)
+        {
+            ReleaseDeviceResources();
+            if (!_recoverFailureLogged)
+            {
+                _recoverFailureLogged = true;
+                Core.Log.Ex("Renderer.RecoverDevice", ex);
+            }
+            return false;
         }
 
-        if (snapTargetIndex >= 0 && snapTargetIndex < items.Count)
-            DrawSnapTarget(items[snapTargetIndex], camera.Zoom, otherOpacity);
+        _deviceLost = false;
+        _recoverFailureLogged = false;
+        Core.Log.Write("Renderer device recovered");
+        try { OnDeviceRecovered?.Invoke(); }
+        catch (Exception ex) { Core.Log.Ex("Renderer.OnDeviceRecovered", ex); }
+        return true;
+    }
 
-        if (connectFrom.HasValue && connectTo.HasValue)
-        {
-            SetDyn(Theme.Rgb(150, 160, 178), 0.85f * globalOpacity);
-            _d2d.DrawLine(connectFrom.Value, connectTo.Value, _dyn, 3f / MathF.Max(camera.Zoom, 0.01f), _roundStroke);
-        }
+    private static void SafeDispose(IDisposable? d)
+    {
+        try { d?.Dispose(); } catch { }
+    }
 
-        if (widgets != null && widgets.Count > 0)
-            DrawWidgetsWorld(camera, widgets, hoverWidgetIndex, otherOpacity, media);
+    private void ReleaseDeviceResources()
+    {
+        // Cached bitmaps/geometries/formats belong to the old device/factory; drop them so they
+        // reload against the new one. Fields are nulled so a failed rebuild or later Dispose
+        // never double-releases.
+        if (_d2d != null) { try { _d2d.Target = null; } catch { } }
+        SafeDispose(_target);
+        _target = null;
 
-        if (pins != null && pins.Count > 0)
-            DrawPinsWorld(camera, pins, editingPinId, resizePinId, CaretOn(), otherOpacity);
+        foreach (var g in _dotTileGeos.Values) SafeDispose(g);
+        _dotTileGeos.Clear();
+        _dotTileSpacing = -1f; _dotTileRadius = -1f;
 
-        _d2d.Transform = Matrix3x2.Identity;
-        DrawAlignmentGuides(camera, (1f - commitFade) * globalOpacity);
-        if (workspaces != null && workspaces.Count > 0)
-            DrawWorkspaceLabels(camera, workspaces, items, ghosts, (1f - commitFade) * globalOpacity);
-        DrawDesktopLabels(camera, items, (1f - commitFade) * globalOpacity);
-        DrawTileChrome(camera, items, hoverIndex, hoverClose, (1f - commitFade) * globalOpacity);
-        if (pins != null && pins.Count > 0)
-            DrawPinChrome(camera, pins, hoverPinIndex, hoverPinClose, (1f - commitFade) * globalOpacity);
-        DrawOverlayText(items, selectedIndex, (1f - commitFade) * globalOpacity);
-        DrawBatterySaverIndicator((1f - commitFade) * globalOpacity);
-        DrawBookmarkBar(bookmarkCards, items, bitmapProvider, hoverBookmarkSlot, (1f - commitFade) * globalOpacity);
-        DrawArrow((1f - commitFade) * globalOpacity);
-        if (draw != null) DrawToolbar(draw, (1f - commitFade) * globalOpacity);
+        foreach (var g in _roundGeos.Values) SafeDispose(g);
+        _roundGeos.Clear();
 
-        _d2d.EndDraw();
-        if (_pendingShot != null) { TrySaveScreenshot(_pendingShot); _pendingShot = null; }
-        _swapChain.Present(1, PresentFlags.None);
+        foreach (var e in _labelLayouts.Values) SafeDispose(e.layout);
+        _labelLayouts.Clear();
+
+        foreach (var f in _widgetFormats.Values) SafeDispose(f);
+        _widgetFormats.Clear();
+
+        foreach (var b in _pinImages.Values) SafeDispose(b);
+        _pinImages.Clear();
+        foreach (var b in _pathIcons.Values) SafeDispose(b);
+        _pathIcons.Clear();
+
+        SafeDispose(_blur); _blur = null;
+        SafeDispose(_toolGrab); _toolGrab = null;
+        _toolGrabW = _toolGrabH = 0;
+        SafeDispose(_roundStroke); _roundStroke = null;
+
+        SafeDispose(_captionFormat); _captionFormat = null!;
+        SafeDispose(_hintFormat); _hintFormat = null!;
+        SafeDispose(_badgeFormat); _badgeFormat = null!;
+        SafeDispose(_titleFormat); _titleFormat = null!;
+        SafeDispose(_noteFormat); _noteFormat = null!;
+        SafeDispose(_dwrite); _dwrite = null!;
+
+        SafeDispose(_bg); _bg = null!;
+        SafeDispose(_dot); _dot = null!;
+        SafeDispose(_shadow); _shadow = null!;
+        SafeDispose(_placeholder); _placeholder = null!;
+        SafeDispose(_border); _border = null!;
+        SafeDispose(_borderSel); _borderSel = null!;
+        SafeDispose(_glow); _glow = null!;
+        SafeDispose(_text); _text = null!;
+        SafeDispose(_textDim); _textDim = null!;
+        SafeDispose(_red); _red = null!;
+        SafeDispose(_badgeBg); _badgeBg = null!;
+        SafeDispose(_tint); _tint = null!;
+        SafeDispose(_noteBg); _noteBg = null!;
+        SafeDispose(_noteEdge); _noteEdge = null!;
+        SafeDispose(_dyn); _dyn = null!;
+
+        SafeDispose(_d2d); _d2d = null!;
+        SafeDispose(_d2dDevice); _d2dDevice = null!;
+        SafeDispose(_d2dFactory); _d2dFactory = null!;
+        SafeDispose(_swapChain); _swapChain = null!;
+        SafeDispose(_d3dContext); _d3dContext = null!;
+        SafeDispose(_d3dDevice); _d3dDevice = null!;
+
+        // Blur caches failures per device; a fresh device gets a fresh chance.
+        _blurBroken = false;
+        _wpBlurBroken = false;
     }
 
     private string? _pendingShot;
@@ -655,11 +871,222 @@ internal sealed class Renderer : IDisposable
         _text.Opacity = opacity * 0.92f;
         _d2d.DrawLine(p1, p2, _text, 2f, _roundStroke);
         _d2d.DrawLine(p2, p3, _text, 2f, _roundStroke);
+
+        // The edge tab is a real control, not just decoration; label it so it is discoverable.
+        _textDim.Opacity = opacity * 0.78f;
+        _d2d.DrawText("Settings", _hintFormat, new Rect(r.X - 88f, cy - 11f, 78f, 22f), _textDim, DrawTextOptions.Clip);
         _text.Opacity = 1f;
+        _textDim.Opacity = 1f;
+    }
+
+    private static readonly string[] TutorialTitles =
+    {
+        "Drag a window",
+        "Move the canvas",
+        "Switch windows",
+        "Close the canvas",
+    };
+
+    private static readonly string[] TutorialBodies =
+    {
+        "Drag any window tile to a new spot.",
+        "Drag an empty area to pan around.",
+        "Click a window or press Enter to open it.",
+        "Press Esc to return to your desktop.",
+    };
+
+    private System.Drawing.RectangleF TutorialPanelBox()
+    {
+        float w = MathF.Min(_width - 64f, 640f);
+        const float h = 168f;
+        float x = (_width - w) * 0.5f;
+        float y = MathF.Max(_safeTop + 12f, _height - _safeBottom - 46f - h);
+        return new System.Drawing.RectangleF(x, y, w, h);
+    }
+
+    public System.Drawing.RectangleF TutorialPanelRect => TutorialPanelBox();
+
+    public System.Drawing.RectangleF TutorialSkipRect
+    {
+        get
+        {
+            var p = TutorialPanelBox();
+            return new System.Drawing.RectangleF(p.Right - 20f - 116f, p.Bottom - 20f - 32f, 116f, 32f);
+        }
+    }
+
+    private void DrawTutorialCard(int step, bool skipHover, float opacity)
+    {
+        if (opacity <= 0.01f) return;
+        step = Math.Clamp(step, 0, TutorialTitles.Length - 1);
+        var p = TutorialPanelBox();
+        float x = p.X, y = p.Y, w = p.Width, h = p.Height;
+
+        // Soft elevation under the card.
+        var shadow = new RoundedRectangle { Rect = new Rect(x - 6f, y - 6f, w + 12f, h + 14f), RadiusX = 24f, RadiusY = 24f };
+        SetDyn(0, 0.28f * opacity);
+        _d2d.FillRoundedRectangle(shadow, _dyn);
+
+        var card = new RoundedRectangle { Rect = new Rect(x, y, w, h), RadiusX = 20f, RadiusY = 20f };
+        SetDyn(Theme.Rgb(19, 21, 28), 0.97f * opacity);
+        _d2d.FillRoundedRectangle(card, _dyn);
+        SetDyn(_theme.Accent, 0.42f * opacity);
+        _d2d.DrawRoundedRectangle(card, _dyn, 1.2f);
+
+        // Accent bar on the left edge.
+        var bar = new RoundedRectangle { Rect = new Rect(x + 1.2f, y + 20f, 4f, h - 40f), RadiusX = 2f, RadiusY = 2f };
+        SetDyn(_theme.Accent, 0.9f * opacity);
+        _d2d.FillRoundedRectangle(bar, _dyn);
+
+        // Step illustration tile.
+        var iconBox = new RoundedRectangle { Rect = new Rect(x + 22f, y + 36f, 96f, 96f), RadiusX = 18f, RadiusY = 18f };
+        SetDyn(Theme.Rgb(28, 32, 44), 0.95f * opacity);
+        _d2d.FillRoundedRectangle(iconBox, _dyn);
+        SetDyn(_theme.Accent, 0.32f * opacity);
+        _d2d.DrawRoundedRectangle(iconBox, _dyn, 1f);
+        DrawTutorialIcon(step, x + 70f, y + 84f, opacity);
+
+        // Eyebrow, title, body.
+        var eyebrowFmt = WidgetFormat("title", 10.5f);
+        SetDyn(_theme.Accent, 0.92f * opacity);
+        _d2d.DrawText($"TUTORIAL · {step + 1} / {TutorialTitles.Length}", eyebrowFmt,
+            new Rect(x + 138f, y + 20f, 320f, 16f), _dyn, DrawTextOptions.Clip);
+        _text.Opacity = opacity;
+        _d2d.DrawText(TutorialTitles[step], WidgetFormat("title", 19f),
+            new Rect(x + 138f, y + 38f, w - 160f, 30f), _text, DrawTextOptions.Clip);
+        _textDim.Opacity = opacity;
+        _d2d.DrawText(TutorialBodies[step], WidgetFormat("text", 13f),
+            new Rect(x + 138f, y + 74f, w - 160f, 22f), _textDim, DrawTextOptions.Clip);
+
+        // Progress pills.
+        float px = x + 138f;
+        for (int i = 0; i < TutorialTitles.Length; i++)
+        {
+            bool active = i == step;
+            bool done = i < step;
+            float pw = active ? 26f : 8f;
+            var pill = new RoundedRectangle { Rect = new Rect(px, y + 121f, pw, 6f), RadiusX = 3f, RadiusY = 3f };
+            if (active) SetDyn(_theme.Accent, 0.95f * opacity);
+            else if (done) SetDyn(_theme.Accent, 0.45f * opacity);
+            else SetDyn(Theme.Rgb(72, 78, 94), 0.8f * opacity);
+            _d2d.FillRoundedRectangle(pill, _dyn);
+            px += pw + 7f;
+        }
+
+        // Skip button.
+        var sr = TutorialSkipRect;
+        var skip = new RoundedRectangle
+        {
+            Rect = new Rect(sr.X, sr.Y, sr.Width, sr.Height),
+            RadiusX = sr.Height * 0.5f,
+            RadiusY = sr.Height * 0.5f,
+        };
+        SetDyn(_theme.Accent, (skipHover ? 0.26f : 0.10f) * opacity);
+        _d2d.FillRoundedRectangle(skip, _dyn);
+        SetDyn(_theme.Accent, (skipHover ? 0.95f : 0.45f) * opacity);
+        _d2d.DrawRoundedRectangle(skip, _dyn, 1f);
+        _text.Opacity = opacity;
+        _d2d.DrawText("Skip tutorial", WidgetFormat("button", 12f),
+            new Rect(sr.X, sr.Y, sr.Width, sr.Height), _text, DrawTextOptions.Clip);
+
+        _text.Opacity = 1f;
+        _textDim.Opacity = 1f;
+    }
+
+    private void DrawTutorialIcon(int step, float cx, float cy, float opacity)
+    {
+        float a = 0.92f * opacity;
+        switch (step)
+        {
+            case 0: // Drag a tile: a small tile plus a diagonal arrow.
+            {
+                var tile = new RoundedRectangle { Rect = new Rect(cx - 32f, cy - 22f, 38f, 28f), RadiusX = 6f, RadiusY = 6f };
+                SetDyn(_theme.Accent, 0.18f * opacity);
+                _d2d.FillRoundedRectangle(tile, _dyn);
+                SetDyn(_theme.Accent, a);
+                _d2d.DrawRoundedRectangle(tile, _dyn, 1.6f);
+                var from = new Vector2(cx - 6f, cy + 16f);
+                var to = new Vector2(cx + 24f, cy - 10f);
+                _d2d.DrawLine(from, to, _dyn, 2f, _roundStroke);
+                _d2d.DrawLine(to, to + new Vector2(-9f, 1f), _dyn, 2f, _roundStroke);
+                _d2d.DrawLine(to, to + new Vector2(-1f, 9f), _dyn, 2f, _roundStroke);
+                break;
+            }
+            case 1: // Pan: four-way arrows.
+            {
+                SetDyn(_theme.Accent, a);
+                _d2d.DrawLine(new Vector2(cx - 26f, cy), new Vector2(cx + 26f, cy), _dyn, 2f, _roundStroke);
+                _d2d.DrawLine(new Vector2(cx, cy - 26f), new Vector2(cx, cy + 26f), _dyn, 2f, _roundStroke);
+                _d2d.DrawLine(new Vector2(cx - 26f, cy), new Vector2(cx - 18f, cy - 5f), _dyn, 2f, _roundStroke);
+                _d2d.DrawLine(new Vector2(cx - 26f, cy), new Vector2(cx - 18f, cy + 5f), _dyn, 2f, _roundStroke);
+                _d2d.DrawLine(new Vector2(cx + 26f, cy), new Vector2(cx + 18f, cy - 5f), _dyn, 2f, _roundStroke);
+                _d2d.DrawLine(new Vector2(cx + 26f, cy), new Vector2(cx + 18f, cy + 5f), _dyn, 2f, _roundStroke);
+                _d2d.DrawLine(new Vector2(cx, cy - 26f), new Vector2(cx - 5f, cy - 18f), _dyn, 2f, _roundStroke);
+                _d2d.DrawLine(new Vector2(cx, cy - 26f), new Vector2(cx + 5f, cy - 18f), _dyn, 2f, _roundStroke);
+                _d2d.DrawLine(new Vector2(cx, cy + 26f), new Vector2(cx - 5f, cy + 18f), _dyn, 2f, _roundStroke);
+                _d2d.DrawLine(new Vector2(cx, cy + 26f), new Vector2(cx + 5f, cy + 18f), _dyn, 2f, _roundStroke);
+                break;
+            }
+            case 2: // Switch: two overlapping windows.
+            {
+                var a1 = new RoundedRectangle { Rect = new Rect(cx - 30f, cy - 24f, 34f, 26f), RadiusX = 5f, RadiusY = 5f };
+                var a2 = new RoundedRectangle { Rect = new Rect(cx - 4f, cy - 4f, 34f, 26f), RadiusX = 5f, RadiusY = 5f };
+                SetDyn(_theme.Accent, 0.16f * opacity);
+                _d2d.FillRoundedRectangle(a1, _dyn);
+                _d2d.FillRoundedRectangle(a2, _dyn);
+                SetDyn(_theme.Accent, a);
+                _d2d.DrawRoundedRectangle(a1, _dyn, 1.6f);
+                _d2d.DrawRoundedRectangle(a2, _dyn, 1.6f);
+                _d2d.DrawLine(new Vector2(cx + 2f, cy - 18f), new Vector2(cx + 16f, cy - 18f), _dyn, 2f, _roundStroke);
+                _d2d.DrawLine(new Vector2(cx + 16f, cy - 18f), new Vector2(cx + 11f, cy - 22f), _dyn, 2f, _roundStroke);
+                _d2d.DrawLine(new Vector2(cx + 16f, cy - 18f), new Vector2(cx + 11f, cy - 14f), _dyn, 2f, _roundStroke);
+                break;
+            }
+            default: // Close: Esc keycap.
+            {
+                var key = new RoundedRectangle { Rect = new Rect(cx - 32f, cy - 18f, 64f, 34f), RadiusX = 8f, RadiusY = 8f };
+                SetDyn(_theme.Accent, 0.16f * opacity);
+                _d2d.FillRoundedRectangle(key, _dyn);
+                SetDyn(_theme.Accent, a);
+                _d2d.DrawRoundedRectangle(key, _dyn, 1.6f);
+                _text.Opacity = opacity;
+                _d2d.DrawText("Esc", WidgetFormat("badge", 14f), new Rect(cx - 32f, cy - 18f, 64f, 34f), _text, DrawTextOptions.Clip);
+                _text.Opacity = 1f;
+                break;
+            }
+        }
+    }
+
+    private void DrawHelpCard(string title, string[] lines, string footer, float opacity)
+    {
+        if (opacity <= 0.01f) return;
+        float w = MathF.Min(_width - 64f, 760f);
+        const float lineH = 26f;
+        float h = 54f + lines.Length * lineH + 44f;
+        float x = (_width - w) * 0.5f;
+        float y = _safeTop + MathF.Max(12f, (_height - _safeTop - _safeBottom - h) * 0.5f);
+
+        var rr = new RoundedRectangle { Rect = new Rect(x, y, w, h), RadiusX = 18f, RadiusY = 18f };
+        SetDyn(Theme.Rgb(18, 20, 26), 0.96f * opacity);
+        _d2d.FillRoundedRectangle(rr, _dyn);
+        SetDyn(Theme.Rgb(95, 105, 128), 0.85f * opacity);
+        _d2d.DrawRoundedRectangle(rr, _dyn, 1.2f);
+
+        _text.Opacity = opacity;
+        _d2d.DrawText(title, _captionFormat, new Rect(x, y + 14f, w, 30f), _text, DrawTextOptions.Clip);
+        _textDim.Opacity = opacity;
+        for (int i = 0; i < lines.Length; i++)
+            _d2d.DrawText(lines[i], _hintFormat,
+                new Rect(x + 22f, y + 50f + i * lineH, w - 44f, lineH), _textDim, DrawTextOptions.Clip);
+        _text.Opacity = opacity * 0.72f;
+        _d2d.DrawText(footer, _hintFormat, new Rect(x, y + h - 34f, w, 22f), _text, DrawTextOptions.Clip);
+        _text.Opacity = 1f;
+        _textDim.Opacity = 1f;
     }
 
     private void DrawDotGrid(Camera camera, float opacity)
     {
+        if (opacity <= 0.003f) return;
         _dot.Opacity = opacity;
 
         float baseSpacing = Math.Clamp(_theme.DotSpacing, 40, 200);
@@ -674,14 +1101,65 @@ internal sealed class Renderer : IDisposable
         float startY = MathF.Floor(topLeft.Y / spacing) * spacing;
         float radius = Math.Clamp(_theme.DotSize, 6, 50) / 10f;
 
-        for (float wx = startX; wx <= bottomRight.X; wx += spacing)
+        int cols = Math.Max(0, (int)MathF.Floor((bottomRight.X - startX) / spacing) + 1);
+        int rows = Math.Max(0, (int)MathF.Floor((bottomRight.Y - startY) / spacing) + 1);
+        if (cols == 0 || rows == 0) return;
+
+        // Dots are still only generated for the visible world range (no off-screen work), but
+        // up to 16x16 of them live in one cached path geometry. Tiles are positioned with the
+        // context transform, so panning costs a few FillGeometry calls instead of ~10k FillEllipse.
+        EnsureDotTileCache(spacing, radius);
+        for (int ty = 0; ty < rows; ty += DotTileDots)
         {
-            for (float wy = startY; wy <= bottomRight.Y; wy += spacing)
+            int tileRows = Math.Min(DotTileDots, rows - ty);
+            for (int tx = 0; tx < cols; tx += DotTileDots)
             {
-                Vector2 s = camera.WorldToScreen(new Vector2(wx, wy));
-                _d2d.FillEllipse(new Ellipse(new Vector2(s.X, s.Y), radius, radius), _dot);
+                int tileCols = Math.Min(DotTileDots, cols - tx);
+                ID2D1PathGeometry geo = GetDotTile(tileCols, tileRows, spacing, radius);
+                Vector2 origin = camera.WorldToScreen(new Vector2(startX + tx * spacing, startY + ty * spacing));
+                _d2d.Transform = Matrix3x2.CreateTranslation(origin.X, origin.Y);
+                _d2d.FillGeometry(geo, _dot);
             }
         }
+        _d2d.Transform = Matrix3x2.Identity;
+    }
+
+    private void EnsureDotTileCache(float spacing, float radius)
+    {
+        if (_dotTileSpacing == spacing && _dotTileRadius == radius) return;
+        foreach (var g in _dotTileGeos.Values) g.Dispose();
+        _dotTileGeos.Clear();
+        _dotTileSpacing = spacing;
+        _dotTileRadius = radius;
+    }
+
+    private ID2D1PathGeometry GetDotTile(int cols, int rows, float spacing, float radius)
+    {
+        if (_dotTileGeos.TryGetValue((cols, rows), out var cached)) return cached;
+
+        ID2D1PathGeometry geo = _d2dFactory.CreatePathGeometry();
+        using (var sink = geo.Open())
+        {
+            sink.SetFillMode(Vortice.Direct2D1.FillMode.Winding);
+            for (int ix = 0; ix < cols; ix++)
+                for (int iy = 0; iy < rows; iy++)
+                    AddCircleFigure(sink, new Vector2(ix * spacing, iy * spacing), radius);
+            sink.Close();
+        }
+        _dotTileGeos[(cols, rows)] = geo;
+        return geo;
+    }
+
+    // Four cubic Beziers per dot (the standard circle approximation D2D itself uses for ellipses).
+    private static void AddCircleFigure(ID2D1GeometrySink sink, Vector2 c, float r)
+    {
+        float o = r * CircleBezierKappa;
+        sink.BeginFigure(new Vector2(c.X + r, c.Y), FigureBegin.Filled);
+        sink.AddBezier(new BezierSegment(new Vector2(c.X + r, c.Y + o), new Vector2(c.X + o, c.Y + r), new Vector2(c.X, c.Y + r)));
+        sink.AddBezier(new BezierSegment(new Vector2(c.X - o, c.Y + r), new Vector2(c.X - r, c.Y + o), new Vector2(c.X - r, c.Y)));
+        sink.AddBezier(new BezierSegment(new Vector2(c.X - r, c.Y - o), new Vector2(c.X - o, c.Y - r), new Vector2(c.X, c.Y - r)));
+        sink.AddBezier(new BezierSegment(new Vector2(c.X + o, c.Y - r), new Vector2(c.X + r, c.Y - o), new Vector2(c.X + r, c.Y)));
+        sink.EndFigure(FigureEnd.Closed);
     }
 
     private float Fade(IntPtr hwnd) => ContentFadeProvider?.Invoke(hwnd) ?? 1f;
@@ -693,11 +1171,11 @@ internal sealed class Renderer : IDisposable
         float hoverScale = 1f + _theme.HoverLift / 1000f;
         const float stiffness = 320f, damping = 17f;
 
-        var live = new HashSet<string>();
+        _liveSpringKeys.Clear();
         for (int i = 0; i < items.Count; i++)
         {
             string key = items[i].AppKey;
-            live.Add(key);
+            _liveSpringKeys.Add(key);
             float target = (i == hoverIndex && commitFade <= 0f) ? 1f : 0f;
             _hoverSprings.TryGetValue(key, out Vector2 s);
             s.Y += ((target - s.X) * stiffness - s.Y * damping) * dt;
@@ -707,8 +1185,12 @@ internal sealed class Renderer : IDisposable
         }
 
         if (_hoverSprings.Count > items.Count + 16)
-            foreach (var k in _hoverSprings.Keys.Where(k => !live.Contains(k)).ToList())
-                _hoverSprings.Remove(k);
+        {
+            _deadSpringKeys.Clear();
+            foreach (string k in _hoverSprings.Keys)
+                if (!_liveSpringKeys.Contains(k)) _deadSpringKeys.Add(k);
+            foreach (string k in _deadSpringKeys) _hoverSprings.Remove(k);
+        }
     }
 
     private readonly System.Diagnostics.Stopwatch _caretClock = System.Diagnostics.Stopwatch.StartNew();
@@ -716,6 +1198,7 @@ internal sealed class Renderer : IDisposable
 
     public float MeasureNoteTextHeight(string text, float contentWidth)
     {
+        if (_deviceLost || _dwrite == null) return 0f;
         if (string.IsNullOrEmpty(text)) text = " ";
         using var layout = _dwrite.CreateTextLayout(text, _noteFormat, MathF.Max(10f, contentWidth), 100000f);
         return layout.Metrics.Height;
@@ -1124,14 +1607,14 @@ internal sealed class Renderer : IDisposable
                 var img = GetPinImage(pin.ImageFile);
                 if (img != null)
                 {
-                    using var geo = _d2dFactory.CreateRoundedRectangleGeometry(rr);
+                    ID2D1RoundedRectangleGeometry geo = GetRoundGeo(rect, rad, rad);
                     _d2d.PushLayer(new LayerParameters1
                     {
                         ContentBounds = rect,
                         GeometricMask = geo,
                         Opacity = 1f,
                         MaskAntialiasMode = AntialiasMode.PerPrimitive,
-                        MaskTransform = Matrix3x2.Identity,
+                        MaskTransform = Matrix3x2.CreateTranslation(rect.X, rect.Y),
                         LayerOptions = LayerOptions1.None,
                     }, null!);
                     var sz = img.Size;
@@ -1314,14 +1797,14 @@ internal sealed class Renderer : IDisposable
 
         if (blurred != null)
         {
-            using var geo = _d2dFactory.CreateRoundedRectangleGeometry(rr);
+            ID2D1RoundedRectangleGeometry geo = GetRoundGeo(r, 12f, 12f);
             _d2d.PushLayer(new LayerParameters1
             {
                 ContentBounds = r,
                 GeometricMask = geo,
                 Opacity = 1f,
                 MaskAntialiasMode = AntialiasMode.PerPrimitive,
-                MaskTransform = Matrix3x2.Identity,
+                MaskTransform = Matrix3x2.CreateTranslation(r.X, r.Y),
                 LayerOptions = LayerOptions1.None,
             }, null!);
             _d2d.DrawImage(blurred);
@@ -1540,6 +2023,33 @@ internal sealed class Renderer : IDisposable
     private readonly List<(string id, System.Drawing.RectangleF rect)> _wsLabelRects = new();
     public IReadOnlyList<(string id, System.Drawing.RectangleF rect)> WorkspaceLabelRects => _wsLabelRects;
 
+    // Label layouts are keyed by role (format + fixed 12.5px size) and text; a changed string
+    // naturally misses into a fresh layout, and the cache is cleared when it reaches the cap.
+    private (IDWriteTextLayout layout, float width, float height) GetLabelLayout(string role, string text)
+    {
+        string key = role + "\u0001" + text;
+        if (_labelLayouts.TryGetValue(key, out var entry)) return entry;
+        if (_labelLayouts.Count >= MaxLabelLayouts)
+        {
+            foreach (var e in _labelLayouts.Values) e.layout.Dispose();
+            _labelLayouts.Clear();
+        }
+        IDWriteTextLayout layout = _dwrite.CreateTextLayout(text, _titleFormat, 4000f, 200f);
+        var mt = layout.Metrics;
+        entry = (layout, mt.Width, mt.Height);
+        _labelLayouts[key] = entry;
+        return entry;
+    }
+
+    // DrawText(text, _titleFormat, pill) centred the glyphs in the pill; the cached layout is a
+    // fixed 4000x200 box, so place its centre on the pill centre for the same result.
+    private void DrawLabelLayout(IDWriteTextLayout layout, Rect pill, ID2D1Brush brush)
+    {
+        _d2d.DrawTextLayout(
+            new Vector2(pill.X + pill.Width * 0.5f - 2000f, pill.Y + pill.Height * 0.5f - 100f),
+            layout, brush, DrawTextOptions.None);
+    }
+
     private void DrawWorkspaceLabels(Camera cam, IReadOnlyList<Workspace> workspaces,
         IReadOnlyList<WindowItem> items, IReadOnlyList<GhostTile>? ghosts, float opacity)
     {
@@ -1562,10 +2072,9 @@ internal sealed class Renderer : IDisposable
             if (n == 0) continue;
 
             Vector2 sp = cam.WorldToScreen(new Vector2(sumX / n, minTop));
-            using var layout = _dwrite.CreateTextLayout(ws.Name, _titleFormat, 4000f, 200f);
-            var mt = layout.Metrics;
+            var (layout, tw, th) = GetLabelLayout("ws", ws.Name);
             float padX = 13f, padY = 5f;
-            float w = mt.Width + padX * 2f, h = mt.Height + padY * 2f;
+            float w = tw + padX * 2f, h = th + padY * 2f;
             var pill = new Rect(sp.X - w * 0.5f, sp.Y - h - 10f, w, h);
             _wsLabelRects.Add((ws.Id, new System.Drawing.RectangleF(pill.X, pill.Y, pill.Width, pill.Height)));
 
@@ -1576,7 +2085,7 @@ internal sealed class Renderer : IDisposable
             int rr8 = (ws.Tint >> 16) & 0xFF, gg = (ws.Tint >> 8) & 0xFF, bb = ws.Tint & 0xFF;
             float lum = (0.299f * rr8 + 0.587f * gg + 0.114f * bb) / 255f;
             SetDyn(lum > 0.62f ? Theme.Rgb(18, 20, 24) : Theme.Rgb(240, 243, 248), opacity);
-            _d2d.DrawText(ws.Name, _titleFormat, pill, _dyn, DrawTextOptions.None);
+            DrawLabelLayout(layout, pill, _dyn);
         }
     }
 
@@ -1597,10 +2106,9 @@ internal sealed class Renderer : IDisposable
         foreach (var g in groups.Values)
         {
             Vector2 sp = cam.WorldToScreen(new Vector2(g.minX, g.minY));
-            using var layout = _dwrite.CreateTextLayout(g.label, _titleFormat, 4000f, 200f);
-            var mt = layout.Metrics;
+            var (layout, tw, th) = GetLabelLayout("desktop", g.label);
             float padX = 12f, padY = 5f;
-            float w = mt.Width + padX * 2f, h = mt.Height + padY * 2f;
+            float w = tw + padX * 2f, h = th + padY * 2f;
             var pill = new Rect(sp.X, sp.Y - h - 12f, w, h);
             var rr = new RoundedRectangle { Rect = pill, RadiusX = h * 0.5f, RadiusY = h * 0.5f };
             SetDyn(Theme.Rgb(18, 20, 26), 0.92f * opacity);
@@ -1608,9 +2116,30 @@ internal sealed class Renderer : IDisposable
             SetDyn(Theme.Rgb(160, 170, 190), 0.9f * opacity);
             _d2d.DrawRoundedRectangle(rr, _dyn, 1.4f);
             _text.Opacity = opacity;
-            _d2d.DrawText(g.label, _titleFormat, pill, _text, DrawTextOptions.None);
+            DrawLabelLayout(layout, pill, _text);
             _text.Opacity = 1f;
         }
+    }
+
+    // Rounded-rect clip geometries are built at the origin and translated with the layer's
+    // MaskTransform, so identical tile sizes reuse one COM geometry across frames.
+    private ID2D1RoundedRectangleGeometry GetRoundGeo(Rect rect, float rx, float ry)
+    {
+        var key = (rect.Width, rect.Height, rx, ry);
+        if (_roundGeos.TryGetValue(key, out var cached)) return cached;
+        if (_roundGeos.Count >= MaxRoundGeos)
+        {
+            foreach (var g in _roundGeos.Values) g.Dispose();
+            _roundGeos.Clear();
+        }
+        var geo = _d2dFactory.CreateRoundedRectangleGeometry(new RoundedRectangle
+        {
+            Rect = new Rect(0f, 0f, rect.Width, rect.Height),
+            RadiusX = rx,
+            RadiusY = ry,
+        });
+        _roundGeos[key] = geo;
+        return geo;
     }
 
     private static bool AspectClose(ID2D1Bitmap bmp, Rect rect)
@@ -1641,14 +2170,14 @@ internal sealed class Renderer : IDisposable
             return;
         }
 
-        using var geo = _d2dFactory.CreateRoundedRectangleGeometry(rounded);
+        ID2D1RoundedRectangleGeometry geo = GetRoundGeo(rect, rounded.RadiusX, rounded.RadiusY);
         _d2d.PushLayer(new LayerParameters1
         {
             ContentBounds = rect,
             GeometricMask = geo,
             Opacity = 1f,
             MaskAntialiasMode = AntialiasMode.PerPrimitive,
-            MaskTransform = Matrix3x2.Identity,
+            MaskTransform = Matrix3x2.CreateTranslation(rect.X, rect.Y),
             LayerOptions = LayerOptions1.None,
         }, null!);
 
@@ -1780,10 +2309,9 @@ internal sealed class Renderer : IDisposable
     {
         if (!BatterySaverActive || opacity <= 0.01f) return;
         const string text = "Battery saver Active";
-        using var layout = _dwrite.CreateTextLayout(text, _titleFormat, 4000f, 200f);
-        var mt = layout.Metrics;
+        var (layout, tw, th) = GetLabelLayout("battery", text);
         float padX = 10f, padY = 4f;
-        float w = mt.Width + padX * 2f, h = mt.Height + padY * 2f;
+        float w = tw + padX * 2f, h = th + padY * 2f;
         var pill = new Rect(22f, _safeTop + 8f, w, h);
         var rr = new RoundedRectangle { Rect = pill, RadiusX = h * 0.5f, RadiusY = h * 0.5f };
         SetDyn(Theme.Rgb(26, 29, 36), 0.92f * opacity);
@@ -1791,7 +2319,7 @@ internal sealed class Renderer : IDisposable
         SetDyn(Theme.Rgb(255, 196, 84), 0.95f * opacity);
         _d2d.DrawRoundedRectangle(rr, _dyn, 1.2f);
         _text.Opacity = opacity;
-        _d2d.DrawText(text, _titleFormat, pill, _text, DrawTextOptions.None);
+        DrawLabelLayout(layout, pill, _text);
         _text.Opacity = 1f;
     }
 
@@ -1823,42 +2351,9 @@ internal sealed class Renderer : IDisposable
 
     public void Dispose()
     {
-        _captionFormat?.Dispose();
-        _hintFormat?.Dispose();
-        _badgeFormat?.Dispose();
-        _titleFormat?.Dispose();
-        _dwrite?.Dispose();
-        _bg?.Dispose();
-        _dot?.Dispose();
-        _shadow?.Dispose();
-        _placeholder?.Dispose();
-        _border?.Dispose();
-        _borderSel?.Dispose();
-        _glow?.Dispose();
-        _tint?.Dispose();
-        _blur?.Dispose();
-        _roundStroke?.Dispose();
-        _text?.Dispose();
-        _textDim?.Dispose();
-        _red?.Dispose();
-        _badgeBg?.Dispose();
-        _noteBg?.Dispose();
-        _noteEdge?.Dispose();
-        _dyn?.Dispose();
-        _toolGrab?.Dispose();
-        _noteFormat?.Dispose();
-        foreach (var f in _widgetFormats.Values) f.Dispose();
-        _widgetFormats.Clear();
-        foreach (var b in _pinImages.Values) b.Dispose();
-        _pinImages.Clear();
-        foreach (var b in _pathIcons.Values) b?.Dispose();
-        _pathIcons.Clear();
-        _target?.Dispose();
-        _d2d?.Dispose();
-        _d2dDevice?.Dispose();
-        _d2dFactory?.Dispose();
-        _swapChain?.Dispose();
-        _d3dContext?.Dispose();
-        _d3dDevice?.Dispose();
+        _deviceLost = true;
+        OnDeviceLost = null;
+        OnDeviceRecovered = null;
+        ReleaseDeviceResources();
     }
 }

@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using static LaptopedWM.Native.NativeMethods;
 
@@ -19,9 +21,13 @@ internal enum NavKey
 /// Windows Precision Touchpad system-gesture shortcuts.
 ///
 /// Threading: the hook callback runs on the thread that constructed this object (normally the UI
-/// thread, which owns the message loop). Events are raised synchronously on that thread, so
-/// handlers should post to the UI (or act quickly) and must not pump messages. A re-entrancy guard
-/// passes nested hook callbacks straight through.
+/// thread, which owns the message loop). Key state (_downKeys) and modifier checks stay on that
+/// thread, but event handlers are marshalled to a dedicated single background worker through a
+/// bounded FIFO queue so a slow handler can never stall the hook (Windows silently removes hooks
+/// that block too long, and blocking stalls input system-wide). Events are delivered in order with
+/// the argument values captured at callback time; handlers must still post to the UI thread for
+/// UI work (OverlayForm and SettingsForm already do). A re-entrancy guard passes nested hook
+/// callbacks straight through.
 ///
 /// Injected input: previously every LLKHF_INJECTED event was ignored, which also dropped the
 /// injected Alt+Tab / Win+Tab / Win+D / Win+Ctrl+Arrow that Windows synthesizes for Precision
@@ -31,6 +37,10 @@ internal enum NavKey
 /// </summary>
 internal sealed class AltTabHook : IDisposable
 {
+    private const int HookInstallAttempts = 3;
+    private const int DispatchQueueCapacity = 64;
+    private const int DispatchJoinTimeoutMs = 500;
+
     private readonly LowLevelKeyboardProc _proc;
     private IntPtr _hookHandle;
 
@@ -42,31 +52,49 @@ internal sealed class AltTabHook : IDisposable
     // Guards against re-entering HookCallback if an event handler pumps messages.
     private bool _inCallback;
 
+    // Bounded FIFO of event invocations; the hook callback only enqueues (TryAdd, never blocks).
+    // Full-queue events are dropped rather than stalling input.
+    private readonly BlockingCollection<Action> _dispatchQueue =
+        new(new ConcurrentQueue<Action>(), DispatchQueueCapacity);
+    private readonly Thread _dispatchThread;
+    private int _disposed;
+
     // Opt-in diagnostics for touchpad gesture debugging (LaptopedWM_TRACKPAD_DEBUG=1). Only logs
     // which hook event fired and whether the source event was injected — never the whole key stream.
     private readonly bool _debugTrackpad =
         Environment.GetEnvironmentVariable("LaptopedWM_TRACKPAD_DEBUG") == "1";
 
-    public bool OverlayOpen { get; set; }
+    private volatile bool _overlayOpen;
+    public bool OverlayOpen { get => _overlayOpen; set => _overlayOpen = value; }
 
     /// <summary>
     /// When true, touchpad-style injected shortcuts (Win+Tab, Win+D, Win+Ctrl+Arrow) raise the
     /// Overview/HomeToggle/FocusNearest events instead of driving the native shell UI.
     /// </summary>
-    public bool TrackpadShortcutsEnabled { get; set; } = true;
+    private volatile bool _trackpadShortcutsEnabled = true;
+    public bool TrackpadShortcutsEnabled { get => _trackpadShortcutsEnabled; set => _trackpadShortcutsEnabled = value; }
 
     public const int ModAlt = 1, ModCtrl = 2, ModShift = 4, ModWin = 8;
 
-    public int SummonMods { get; set; } = ModAlt;
-    public int SummonKey { get; set; } = 0x09;
-    public int CommitKey { get; set; } = 0x0D;
-    public int CancelKey { get; set; } = 0x1B;
-    public int MoveUpKey { get; set; } = 0x26;
-    public int MoveDownKey { get; set; } = 0x28;
-    public int MoveLeftKey { get; set; } = 0x25;
-    public int MoveRightKey { get; set; } = 0x27;
+    private volatile int _summonMods = ModAlt;
+    public int SummonMods { get => _summonMods; set => _summonMods = value; }
+    private volatile int _summonKey = 0x09;
+    public int SummonKey { get => _summonKey; set => _summonKey = value; }
+    private volatile int _commitKey = 0x0D;
+    public int CommitKey { get => _commitKey; set => _commitKey = value; }
+    private volatile int _cancelKey = 0x1B;
+    public int CancelKey { get => _cancelKey; set => _cancelKey = value; }
+    private volatile int _moveUpKey = 0x26;
+    public int MoveUpKey { get => _moveUpKey; set => _moveUpKey = value; }
+    private volatile int _moveDownKey = 0x28;
+    public int MoveDownKey { get => _moveDownKey; set => _moveDownKey = value; }
+    private volatile int _moveLeftKey = 0x25;
+    public int MoveLeftKey { get => _moveLeftKey; set => _moveLeftKey = value; }
+    private volatile int _moveRightKey = 0x27;
+    public int MoveRightKey { get => _moveRightKey; set => _moveRightKey = value; }
 
-    public bool Capturing { get; set; }
+    private volatile bool _capturing;
+    public bool Capturing { get => _capturing; set => _capturing = value; }
     public event Action<int, int>? HotkeyCaptured;
 
     /// <summary>Alt+Tab / Alt+Shift+Tab (summon hotkey); bool = reverse direction.</summary>
@@ -88,9 +116,55 @@ internal sealed class AltTabHook : IDisposable
     public AltTabHook()
     {
         _proc = HookCallback;
-        _hookHandle = SetWindowsHookEx(WH_KEYBOARD_LL, _proc, GetModuleHandle(null), 0);
+        _dispatchThread = new Thread(DispatchLoop)
+        {
+            IsBackground = true,
+            Name = "LaptopedWM.AltTabHook.Dispatch",
+        };
+
+        int lastError = 0;
+        for (int attempt = 1; attempt <= HookInstallAttempts; attempt++)
+        {
+            _hookHandle = SetWindowsHookEx(WH_KEYBOARD_LL, _proc, GetModuleHandle(null), 0);
+            if (_hookHandle != IntPtr.Zero) break;
+
+            lastError = Marshal.GetLastWin32Error();
+            Core.Log.Write($"AltTabHook: SetWindowsHookEx failed on attempt {attempt}/{HookInstallAttempts} (Win32 error {lastError}: {new Win32Exception(lastError).Message})");
+            if (attempt < HookInstallAttempts) Thread.Sleep(25 * attempt);
+        }
+
         if (_hookHandle == IntPtr.Zero)
-            throw new InvalidOperationException("Failed to install low-level keyboard hook.");
+        {
+            string message = new Win32Exception(lastError).Message;
+            Core.Log.Write($"AltTabHook: failed to install low-level keyboard hook after {HookInstallAttempts} attempts (Win32 error {lastError}: {message})");
+            throw new InvalidOperationException(
+                $"Failed to install low-level keyboard hook (Win32 error {lastError}: {message}); see LaptopedWM.log.",
+                new Win32Exception(lastError));
+        }
+
+        _dispatchThread.Start();
+    }
+
+    private void DispatchLoop()
+    {
+        foreach (Action action in _dispatchQueue.GetConsumingEnumerable())
+        {
+            try { action(); }
+            catch (Exception ex) { Core.Log.Ex("AltTabHook.EventHandler", ex); }
+        }
+    }
+
+    private void Enqueue(Action action)
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        try
+        {
+            if (!_dispatchQueue.TryAdd(action))
+            {
+                if (_debugTrackpad) Core.Log.Write("AltTabHook: dispatch queue full; dropped event");
+            }
+        }
+        catch (InvalidOperationException) { } // queue completed/disposed (disposing)
     }
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -128,7 +202,8 @@ internal sealed class AltTabHook : IDisposable
                 // Screenshot keyup while the overlay is open (Physical or injected).
                 if (vk == VK_SNAPSHOT && OverlayOpen)
                 {
-                    ScreenshotKey?.Invoke();
+                    var handler = ScreenshotKey;
+                    if (handler != null) Enqueue(handler);
                     return 1;
                 }
                 return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
@@ -144,7 +219,10 @@ internal sealed class AltTabHook : IDisposable
                 if (injected) return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
                 if (IsModifier(vk)) return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
                 Capturing = false;
-                HotkeyCaptured?.Invoke(CurrentMods(), (int)vk);
+                int mods = CurrentMods();
+                int key = (int)vk;
+                var captured = HotkeyCaptured;
+                if (captured != null) Enqueue(() => captured(mods, key));
                 return 1;
             }
 
@@ -156,8 +234,16 @@ internal sealed class AltTabHook : IDisposable
             if ((int)vk == SummonKey && ModsHeld(SummonMods))
             {
                 bool reverse = (SummonMods & ModShift) == 0 && IsModDown(VK_SHIFT);
-                if (_debugTrackpad) Core.Log.Write($"AltTabHook: AltTabPressed reverse={reverse} injected={injected} overlay={OverlayOpen}");
-                AltTabPressed?.Invoke(reverse);
+                bool overlay = OverlayOpen;
+                var handler = AltTabPressed;
+                if (handler != null || _debugTrackpad)
+                {
+                    Enqueue(() =>
+                    {
+                        if (_debugTrackpad) Core.Log.Write($"AltTabHook: AltTabPressed reverse={reverse} injected={injected} overlay={overlay}");
+                        handler?.Invoke(reverse);
+                    });
+                }
                 return 1;
             }
 
@@ -175,8 +261,16 @@ internal sealed class AltTabHook : IDisposable
                 {
                     if (!isRepeat)
                     {
-                        if (_debugTrackpad) Core.Log.Write($"AltTabHook: OverviewPressed injected={injected} overlay={OverlayOpen}");
-                        OverviewPressed?.Invoke();
+                        bool overlay = OverlayOpen;
+                        var handler = OverviewPressed;
+                        if (handler != null || _debugTrackpad)
+                        {
+                            Enqueue(() =>
+                            {
+                                if (_debugTrackpad) Core.Log.Write($"AltTabHook: OverviewPressed injected={injected} overlay={overlay}");
+                                handler?.Invoke();
+                            });
+                        }
                     }
                     return 1; // Keydown suppression is enough; Tab keyup passes harmlessly.
                 }
@@ -189,8 +283,16 @@ internal sealed class AltTabHook : IDisposable
                     {
                         if (!isRepeat)
                         {
-                            if (_debugTrackpad) Core.Log.Write($"AltTabHook: HomeTogglePressed injected={injected} overlay={OverlayOpen}");
-                            HomeTogglePressed?.Invoke();
+                            bool overlay = OverlayOpen;
+                            var handler = HomeTogglePressed;
+                            if (handler != null || _debugTrackpad)
+                            {
+                                Enqueue(() =>
+                                {
+                                    if (_debugTrackpad) Core.Log.Write($"AltTabHook: HomeTogglePressed injected={injected} overlay={overlay}");
+                                    handler?.Invoke();
+                                });
+                            }
                         }
                         return 1;
                     }
@@ -209,8 +311,16 @@ internal sealed class AltTabHook : IDisposable
                         {
                             if (!isRepeat)
                             {
-                                if (_debugTrackpad) Core.Log.Write($"AltTabHook: FocusNearestPressed dir={dir} injected={injected} overlay={OverlayOpen}");
-                                FocusNearestPressed?.Invoke(dir);
+                                bool overlay = OverlayOpen;
+                                var handler = FocusNearestPressed;
+                                if (handler != null || _debugTrackpad)
+                                {
+                                    Enqueue(() =>
+                                    {
+                                        if (_debugTrackpad) Core.Log.Write($"AltTabHook: FocusNearestPressed dir={dir} injected={injected} overlay={overlay}");
+                                        handler?.Invoke(dir);
+                                    });
+                                }
                             }
                             return 1;
                         }
@@ -233,7 +343,9 @@ internal sealed class AltTabHook : IDisposable
                     NavKey.None;
                 if (nav != NavKey.None)
                 {
-                    NavPressed?.Invoke(nav, IsModDown(VK_SHIFT));
+                    bool shift = IsModDown(VK_SHIFT);
+                    var handler = NavPressed;
+                    if (handler != null) Enqueue(() => handler(nav, shift));
                     return 1;
                 }
             }
@@ -290,11 +402,25 @@ internal sealed class AltTabHook : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
         if (_hookHandle != IntPtr.Zero)
         {
             UnhookWindowsHookEx(_hookHandle);
             _hookHandle = IntPtr.Zero;
         }
         _downKeys.Clear();
+
+        // Drop pending events, then let the worker finish any in-flight handler and exit.
+        while (_dispatchQueue.TryTake(out _)) { }
+        try { _dispatchQueue.CompleteAdding(); } catch (ObjectDisposedException) { }
+
+        if (Thread.CurrentThread != _dispatchThread)
+            _dispatchThread.Join(DispatchJoinTimeoutMs);
+
+        if (!_dispatchThread.IsAlive)
+        {
+            try { _dispatchQueue.Dispose(); } catch { }
+        }
     }
 }

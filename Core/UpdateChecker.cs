@@ -23,6 +23,7 @@ internal static class UpdateChecker
     private const string ExeAssetName = "LaptopedWM.exe";
     private const string ChecksumsAssetName = "SHA256SUMS.txt";
     private const string UserAgent = "LaptopedWM";
+    internal const string UpdateTempPrefix = "LaptopedWM-update-";
 
     private static readonly string Dir =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LaptopedWM");
@@ -257,6 +258,14 @@ internal static class UpdateChecker
         return true;
     }
 
+    /// <summary>True when <paramref name="value"/> is a 64-character hex SHA-256 digest.</summary>
+    internal static bool IsSha256Hex(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        string trimmed = value.Trim();
+        return trimmed.Length == 64 && IsHex(trimmed);
+    }
+
     internal static string ComputeSha256(string filePath)
     {
         using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -276,10 +285,30 @@ internal static class UpdateChecker
     }
 
     /// <summary>
-    /// Downloads the release exe to <paramref name="destinationPath"/> and verifies its SHA-256
-    /// against the release SHA256SUMS.txt. SHA256SUMS is mandatory.
+    /// Unique destination in %TEMP% for a downloaded update. A fresh random name per download
+    /// keeps a same-user process from pre-creating or swapping the file at a predictable path.
     /// </summary>
-    public static async Task DownloadUpdateAsync(
+    public static string NewUpdateDownloadPath() =>
+        Path.Combine(Path.GetTempPath(), $"{UpdateTempPrefix}{Guid.NewGuid():N}.exe");
+
+    /// <summary>
+    /// True for update payload artifacts (<c>LaptopedWM-update-&lt;x&gt;.exe</c>), false for
+    /// markers (<c>.txt</c>) and in-place replacement temp files (<c>.tmp</c>).
+    /// </summary>
+    internal static bool IsUpdateDownloadFileName(string? fileName)
+    {
+        string name = Path.GetFileName(fileName ?? "");
+        return name.StartsWith(UpdateTempPrefix, StringComparison.OrdinalIgnoreCase)
+            && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            && name.Length > UpdateTempPrefix.Length + ".exe".Length;
+    }
+
+    /// <summary>
+    /// Downloads the release exe to <paramref name="destinationPath"/> and verifies its SHA-256
+    /// against the release SHA256SUMS.txt. SHA256SUMS is mandatory. Returns the verified expected
+    /// hash; pass it to the update helper so it can re-verify itself before applying.
+    /// </summary>
+    public static async Task<string> DownloadUpdateAsync(
         UpdateInfo info, string destinationPath, IProgress<double>? progress, CancellationToken ct)
     {
         if (info == null) throw new ArgumentNullException(nameof(info));
@@ -357,6 +386,7 @@ internal static class UpdateChecker
                     $"Update file checksum mismatch: expected {expectedHash}, got {actual}. The download was discarded.");
             }
             if (total is null or <= 0) progress?.Report(1.0);
+            return expectedHash;
         }
         catch (InvalidDataException)
         {
@@ -388,8 +418,9 @@ internal static class UpdateChecker
             string temp = Path.GetTempPath();
             TimeSpan age = minAge ?? TimeSpan.FromHours(1);
             DateTime cutoff = DateTime.UtcNow - age;
-            foreach (string file in Directory.EnumerateFiles(temp, "LaptopedWM-update-*.exe"))
+            foreach (string file in Directory.EnumerateFiles(temp, UpdateTempPrefix + "*"))
             {
+                if (!IsUpdateDownloadFileName(file)) continue;
                 try
                 {
                     if (File.GetLastWriteTimeUtc(file) > cutoff) continue;

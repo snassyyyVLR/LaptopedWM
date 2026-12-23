@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -122,15 +123,71 @@ internal static class WindowScanner
         return desktop.HasValue ? $"{desktop.Value:N}|{appKey}" : appKey;
     }
 
+    private const int MaxProcessNameCacheEntries = 512;
+
+    // Fallback cache of pid -> executable name (no ".exe"). A cached entry is only used when the
+    // live query fails; successful queries always refresh it, so pid reuse cannot return a stale
+    // name. Cleared when full to keep memory bounded.
+    private static readonly ConcurrentDictionary<uint, string> ProcessNameCache = new();
+
     private static string ProcessNameOf(IntPtr hWnd)
     {
+        uint pid = 0;
         try
         {
-            GetWindowThreadProcessId(hWnd, out uint pid);
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (pid == 0) return "?";
+
+            string? name = QueryProcessName(pid);
+            if (name != null)
+            {
+                RememberProcessName(pid, name);
+                return name;
+            }
+
+            if (ProcessNameCache.TryGetValue(pid, out string? cached)) return cached;
+
+            // Fallback for processes we could not open (e.g. elevated/protected): the managed
+            // Process wrapper may still resolve the name. Only hit on the failure path.
             using var p = System.Diagnostics.Process.GetProcessById((int)pid);
-            return p.ProcessName;
+            name = NormalizeProcessName(p.ProcessName);
+            RememberProcessName(pid, name);
+            return name;
         }
-        catch { return "?"; }
+        catch { return ProcessNameCache.TryGetValue(pid, out string? cached) ? cached : "?"; }
+    }
+
+    private static string? QueryProcessName(uint pid)
+    {
+        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return null;
+        try
+        {
+            var sb = new StringBuilder(1024);
+            uint size = (uint)sb.Capacity;
+            if (!QueryFullProcessImageName(h, 0, sb, ref size)) return null;
+            return NormalizeProcessName(sb.ToString());
+        }
+        finally { CloseHandle(h); }
+    }
+
+    private static void RememberProcessName(uint pid, string name)
+    {
+        if (name == "?") return;
+        if (ProcessNameCache.Count >= MaxProcessNameCacheEntries) ProcessNameCache.Clear();
+        ProcessNameCache[pid] = name;
+    }
+
+    /// <summary>Normalizes a full image path or bare executable name to the process name without
+    /// a directory or ".exe" suffix (e.g. "C:\Program Files\Brave\brave.exe" -> "brave").</summary>
+    internal static string NormalizeProcessName(string? nameOrPath)
+    {
+        if (string.IsNullOrWhiteSpace(nameOrPath)) return "?";
+        string s = nameOrPath.Trim();
+        int sep = s.AsSpan().LastIndexOfAny('\\', '/');
+        if (sep >= 0) s = s[(sep + 1)..];
+        if (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) s = s[..^4];
+        return s.Length == 0 ? "?" : s;
     }
 
     private static IntPtr LastVisibleActivePopup(IntPtr window)
@@ -325,15 +382,4 @@ internal static class WindowScanner
         return ok;
     }
 
-    private static IntPtr GetForegroundWindowSafe()
-    {
-
-        return ForegroundImport.GetForegroundWindow();
-    }
-
-    private static class ForegroundImport
-    {
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        public static extern IntPtr GetForegroundWindow();
-    }
 }

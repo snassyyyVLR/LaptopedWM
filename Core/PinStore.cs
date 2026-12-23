@@ -34,7 +34,7 @@ internal static class PinStore
         try
         {
             Directory.CreateDirectory(Dir);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(pins));
+            AtomicFile.WriteAllText(FilePath, JsonSerializer.Serialize(pins));
         }
         catch (Exception ex) { Log.Ex("PinStore.Save", ex); }
     }
@@ -45,7 +45,8 @@ internal static class PinStore
         {
             Directory.CreateDirectory(ImagesDir);
             string name = Guid.NewGuid().ToString("N") + ".png";
-            img.Save(Path.Combine(ImagesDir, name), System.Drawing.Imaging.ImageFormat.Png);
+            AtomicFile.Write(Path.Combine(ImagesDir, name),
+                stream => img.Save(stream, System.Drawing.Imaging.ImageFormat.Png));
             return name;
         }
         catch (Exception ex) { Log.Ex("PinStore.SaveImage", ex); return null; }

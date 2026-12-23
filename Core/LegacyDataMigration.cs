@@ -26,16 +26,29 @@ internal static class LegacyDataMigration
 
     private static void CopyDirectory(string source, string destination)
     {
-        Directory.CreateDirectory(destination);
+        try { Directory.CreateDirectory(destination); }
+        catch (Exception ex) { Log.Ex("LegacyDataMigration.CopyDirectory", ex); return; }
+
         foreach (string file in Directory.EnumerateFiles(source))
         {
             string name = Path.GetFileName(file);
             if (name.Equals("PrinceWM.log", StringComparison.OrdinalIgnoreCase)) continue;
-            File.Copy(file, Path.Combine(destination, name), overwrite: false);
+            // Per-file isolation: one unreadable/locked file must not abort the whole migration
+            // and leave a half-migrated folder that later startup skips because it now exists.
+            try
+            {
+                File.Copy(file, Path.Combine(destination, name), overwrite: false);
+            }
+            catch (IOException) when (File.Exists(Path.Combine(destination, name)))
+            {
+                // Already migrated in an earlier partial run.
+            }
+            catch (Exception ex) { Log.Ex("LegacyDataMigration.CopyFile", ex); }
         }
         foreach (string dir in Directory.EnumerateDirectories(source))
         {
-            CopyDirectory(dir, Path.Combine(destination, Path.GetFileName(dir)));
+            try { CopyDirectory(dir, Path.Combine(destination, Path.GetFileName(dir))); }
+            catch (Exception ex) { Log.Ex("LegacyDataMigration.CopySubdirectory", ex); }
         }
     }
 }

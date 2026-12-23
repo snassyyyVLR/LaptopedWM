@@ -35,6 +35,12 @@ internal sealed partial class OverlayForm : Form
     private const int DragThreshold = 6;
 
     private bool _open;
+    private int _tutorialStep;
+    private bool _tutorialSkipHover;
+    private bool _tutorialReopenPending;
+    private bool _tutorialSuppressCloseOnce;
+    private bool _tutorialClickSwallowed;
+    private bool _showCheatsheet;
 
     private bool _committing;
     private float _commitElapsed;
@@ -92,6 +98,8 @@ internal sealed partial class OverlayForm : Form
     private readonly List<Widget> _widgets = WidgetStore.Load();
     private readonly List<Widget> _visibleWidgets = new();
     private readonly MediaWidgetService _media = new();
+    private readonly DebouncedAction _drawSaveDebounce;
+    private readonly DebouncedAction _widgetSaveDebounce;
     private int _hoverWidget = -1;
     private int _widgetDrag = -1;
     private bool _widgetDragged;
@@ -203,6 +211,9 @@ internal sealed partial class OverlayForm : Form
 
         _draw.Strokes = _strokes;
         _draw.Size = DrawSizes[_drawSizeIdx];
+        _tutorialStep = TutorialStore.LoadStep();
+        _drawSaveDebounce = new DebouncedAction(350, () => DrawStore.Save(_strokes));
+        _widgetSaveDebounce = new DebouncedAction(350, () => WidgetStore.Save(_widgets));
 
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.Opaque | ControlStyles.UserPaint, true);
         UpdateStyles();
@@ -242,6 +253,11 @@ internal sealed partial class OverlayForm : Form
         menu.Items.Add("LaptopedWM").Enabled = false;
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Check for updates…", null, (_, _) => _ = CheckForUpdatesAsync(manual: true));
+        menu.Items.Add("Settings…", null, (_, _) => PostToUi(() =>
+        {
+            if (!_open) OnAltTab(false);
+            if (_open) ToggleSettings();
+        }));
         menu.Items.Add("Exit", null, (_, _) => ExitApplication());
         _tray = new NotifyIcon
         {
@@ -342,19 +358,18 @@ internal sealed partial class OverlayForm : Form
 
     private async Task InstallUpdateAsync(UpdateInfo info)
     {
-        string dest = Path.Combine(Path.GetTempPath(), $"LaptopedWM-update-{info.Version}.exe");
-        try { if (File.Exists(dest)) File.Delete(dest); }
-        catch (Exception ex) { Core.Log.Ex("UpdateChecker.DeleteOldDownload", ex); }
+        string dest = UpdateChecker.NewUpdateDownloadPath();
 
         using var dlg = new UpdateDownloadDialog(info.Tag);
         using var cts = new System.Threading.CancellationTokenSource();
         dlg.CancelRequested += () => cts.Cancel();
         dlg.Show();
 
+        string expectedSha;
         try
         {
             var progress = new Progress<double>(dlg.SetProgress);
-            await UpdateChecker.DownloadUpdateAsync(info, dest, progress, cts.Token);
+            expectedSha = await UpdateChecker.DownloadUpdateAsync(info, dest, progress, cts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -378,7 +393,7 @@ internal sealed partial class OverlayForm : Form
             return;
         }
 
-        if (!UpdateInstaller.StartHelper(dest, target, Environment.ProcessId))
+        if (!UpdateInstaller.StartHelper(dest, target, Environment.ProcessId, expectedSha))
         {
             ShowUpdateError("The update was downloaded and verified, but the updater helper could not be started.", info.ReleaseUrl);
             return;
@@ -448,6 +463,8 @@ internal sealed partial class OverlayForm : Form
 
         try
         {
+            _drawSaveDebounce.Flush();
+            _widgetSaveDebounce.Flush();
             LayoutStore.Save(SavedPositions);
             SizeStore.Save(SavedSizes);
             PinStore.Save(_pins);
@@ -532,6 +549,30 @@ internal sealed partial class OverlayForm : Form
             _renderer.ContentFadeProvider = h => _captures?.GetContentFade(h) ?? 1f;
             _renderer.IconProvider = it => _captures?.GetIcon(it);
             _renderer.SnapshotProvider = it => _captures?.GetSnapshot(it);
+            _renderer.OnDeviceLost += () =>
+            {
+                // CaptureManager holds raw pointers to the lost device/context; drop it so the
+                // providers stop handing old-device bitmaps to the rebuilt renderer.
+                _captures?.Dispose();
+                _captures = null;
+            };
+            _renderer.OnDeviceRecovered += () => PostToUi(() =>
+            {
+                if (_renderer == null || !_open || _captures != null || !CaptureManager.IsSupported) return;
+                _captures = new CaptureManager(_renderer.D3DDevice, _renderer.D3DContext, _renderer.D2D);
+                _captures.Sync(_allWindows);
+                ApplyPreviewScale();
+                SyncWallpaper();
+                if (_pauseCapturesForFullscreen) _captures.PauseAll();
+                else
+                {
+                    _captures.RefreshAll();
+                    _captures.ResetHeal();
+                    _captures.Update();
+                    _captures.Update();
+                    _captures.ResumeWallpaper();
+                }
+            });
         }
         _bitmapProvider ??= h => _captures?.GetBitmap(h);
     }
@@ -909,20 +950,20 @@ internal sealed partial class OverlayForm : Form
     private void HandleDrawUp()
     {
         if (_drawPanning) { _drawPanning = false; return; }
-        if (_erasing) { _erasing = false; DrawStore.Save(_strokes); return; }
+        if (_erasing) { _erasing = false; _drawSaveDebounce.Schedule(); return; }
         if (_drawing == null) return;
 
         Stroke s = _drawing; _drawing = null;
         var (_, _, w, h) = s.Bounds();
         bool keep = s.Kind == StrokeKind.Free ? s.Count >= 2 : (w > 2f || h > 2f);
-        if (keep) { _strokes.Add(s); DrawStore.Save(_strokes); }
+        if (keep) { _strokes.Add(s); _drawSaveDebounce.Schedule(); }
     }
 
     private void FillAt(Vector2 wp)
     {
 
         for (int i = _strokes.Count - 1; i >= 0; i--)
-            if (_strokes[i].EnclosesPoint(wp)) { _strokes[i].Fill = _draw.Color; DrawStore.Save(_strokes); return; }
+            if (_strokes[i].EnclosesPoint(wp)) { _strokes[i].Fill = _draw.Color; _drawSaveDebounce.Schedule(); return; }
     }
 
     private void EraseAt(Vector2 wp)
@@ -1082,7 +1123,7 @@ internal sealed partial class OverlayForm : Form
         if (kind == WidgetKind.Checklist)
             widget.Checklist.Add(new ChecklistEntry { Text = "New item" });
         _widgets.Add(widget);
-        WidgetStore.Save(_widgets);
+        _widgetSaveDebounce.Schedule();
         RefreshVisibleWidgets();
     }
 
@@ -1090,7 +1131,7 @@ internal sealed partial class OverlayForm : Form
     {
         _widgets.Remove(w);
         if (_resizingWidgetId == w.Id) { _resizingWidgetId = null; _widgetResizeDrag = false; }
-        WidgetStore.Save(_widgets);
+        _widgetSaveDebounce.Schedule();
         RefreshVisibleWidgets();
     }
 
@@ -1117,7 +1158,7 @@ internal sealed partial class OverlayForm : Form
             }
             if (line.Length > 0) w.Checklist.Add(new ChecklistEntry { Text = line, Done = done });
         }
-        WidgetStore.Save(_widgets);
+        _widgetSaveDebounce.Schedule();
         Invalidate();
     }
 
@@ -1138,7 +1179,7 @@ internal sealed partial class OverlayForm : Form
         if (string.IsNullOrWhiteSpace(path)) return;
         if (!w.QuickLaunch.Contains(path, StringComparer.OrdinalIgnoreCase))
             w.QuickLaunch.Add(path);
-        WidgetStore.Save(_widgets);
+        _widgetSaveDebounce.Schedule();
         Invalidate();
     }
 
@@ -1167,7 +1208,7 @@ internal sealed partial class OverlayForm : Form
             menu.Items.Add("Clear completed", null, (_, _) =>
             {
                 w.Checklist.RemoveAll(e => e.Done);
-                WidgetStore.Save(_widgets);
+                _widgetSaveDebounce.Schedule();
                 Invalidate();
             });
         }
@@ -1177,18 +1218,18 @@ internal sealed partial class OverlayForm : Form
             addSelected.Enabled = _selected >= 0 && _selected < _items.Count;
             menu.Items.Add(addSelected);
             menu.Items.Add("Add app…", null, (_, _) => AddQuickLaunchApp(w, false));
-            menu.Items.Add("Clear apps", null, (_, _) => { w.QuickLaunch.Clear(); WidgetStore.Save(_widgets); Invalidate(); });
+            menu.Items.Add("Clear apps", null, (_, _) => { w.QuickLaunch.Clear(); _widgetSaveDebounce.Schedule(); Invalidate(); });
         }
         menu.Items.Add(w.Locked ? "Unlock (allow moving)" : "Lock in place", null, (_, _) =>
         {
             w.Locked = !w.Locked;
-            WidgetStore.Save(_widgets);
+            _widgetSaveDebounce.Schedule();
             Invalidate();
         });
         var (dw, dh) = WidgetLayout.DefaultSize(w.Kind);
         menu.Items.Add("Reset size", null, (_, _) =>
         {
-            w.W = dw; w.H = dh; WidgetStore.Save(_widgets); Invalidate();
+            w.W = dw; w.H = dh; _widgetSaveDebounce.Schedule(); Invalidate();
         });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Remove widget", null, (_, _) => RemoveWidget(w));
@@ -1207,6 +1248,55 @@ internal sealed partial class OverlayForm : Form
     private void UpdateWidgetHover(Point p)
     {
         _hoverWidget = WidgetHit(p);
+    }
+
+    private void CompleteTutorialStep(TutorialStep step)
+    {
+        if (_tutorialStep != (int)step) return;
+        _tutorialStep++;
+        TutorialStore.SaveStep(_tutorialStep);
+        if (step == TutorialStep.SwitchWindow)
+        {
+            // The commit that follows hides the overlay; prompt the user to bring it back via
+            // a tray balloon and do not let that hide also complete the "close" step.
+            _tutorialReopenPending = true;
+            _tutorialSuppressCloseOnce = true;
+        }
+        else if (_tutorialStep >= TutorialStore.Done)
+        {
+            ShowTutorialBalloon("Tutorial complete", "Press ? in the canvas for gestures.");
+        }
+    }
+
+    private void SkipTutorial()
+    {
+        if (_tutorialStep >= TutorialStore.Done) return;
+        _tutorialStep = TutorialStore.Done;
+        _tutorialSkipHover = false;
+        _tutorialReopenPending = false;
+        _tutorialSuppressCloseOnce = false;
+        TutorialStore.SaveStep(_tutorialStep);
+    }
+
+    private void ShowTutorialBalloon(string title, string text)
+    {
+        try
+        {
+            _tray.BalloonTipTitle = title;
+            _tray.BalloonTipText = text;
+            _tray.ShowBalloonTip(4000);
+        }
+        catch (Exception ex) { Core.Log.Ex("Tutorial.Balloon", ex); }
+    }
+
+    private void UpdateTutorialHover(Point p)
+    {
+        bool active = _tutorialStep < TutorialStore.Done && !_showCheatsheet && !Drilled && _renderer != null;
+        bool overSkip = active && _renderer!.TutorialSkipRect.Contains(p);
+        bool overPanel = active && _renderer!.TutorialPanelRect.Contains(p);
+        _tutorialSkipHover = overSkip;
+        if (overSkip) Cursor = Cursors.Hand;
+        else if (overPanel) Cursor = Cursors.Default;
     }
 
     private void UpdateWidgetCursor(Point p)
@@ -1268,7 +1358,7 @@ internal sealed partial class OverlayForm : Form
             if (row >= 0)
             {
                 w.Checklist[row].Done = !w.Checklist[row].Done;
-                WidgetStore.Save(_widgets);
+                _widgetSaveDebounce.Schedule();
                 Invalidate();
                 return true;
             }
@@ -1780,6 +1870,7 @@ internal sealed partial class OverlayForm : Form
     private void BeginCommit(int index)
     {
         if (index < 0 || index >= _items.Count) return;
+        CompleteTutorialStep(TutorialStep.SwitchWindow);
         _selected = index;
         _savedZoom = _camera.Zoom;
         _committing = true;
@@ -1799,6 +1890,7 @@ internal sealed partial class OverlayForm : Form
     private void BeginCommitHwnd(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero) return;
+        CompleteTutorialStep(TutorialStep.SwitchWindow);
         _savedZoom = _camera.Zoom;
         _commitTargetHwnd = hwnd;
         _committing = true;
@@ -2031,6 +2123,9 @@ internal sealed partial class OverlayForm : Form
         if (_settings != null && !_settings.IsDisposed) { _settings.Close(); _settings = null; }
         _open = false;
         _committing = false;
+        bool completingTutorialClose = _tutorialStep == (int)TutorialStep.CloseOverlay &&
+            !_tutorialSuppressCloseOnce && _exitRequested == 0;
+        _tutorialSuppressCloseOnce = false;
         _hook.OverlayOpen = false;
         _closed.Clear();
         _drillApp = null;
@@ -2060,6 +2155,7 @@ internal sealed partial class OverlayForm : Form
         _visiblePins.Clear();
         _hoverPin = -1;
         _hoverPinClose = false;
+        _showCheatsheet = false;
         Cursor = Cursors.Default;
         _wsLabelDrag = null;
         SetDesktopIconsHidden(false);
@@ -2073,6 +2169,15 @@ internal sealed partial class OverlayForm : Form
             _captures.TrimCaches();
         }
         Hide();
+        if (completingTutorialClose) CompleteTutorialStep(TutorialStep.CloseOverlay);
+        if (_tutorialReopenPending)
+        {
+            _tutorialReopenPending = false;
+            ShowTutorialBalloon("LaptopedWM", "Reopen the canvas with Alt+Tab or a 3-finger swipe up.");
+        }
+        _tutorialClickSwallowed = false;
+        _drawSaveDebounce.Flush();
+        _widgetSaveDebounce.Flush();
         LayoutStore.Save(SavedPositions);
         SizeStore.Save(SavedSizes);
         PinStore.Save(_pins);
@@ -2383,6 +2488,12 @@ internal sealed partial class OverlayForm : Form
     {
         if (!_open) return;
 
+        if (_showCheatsheet)
+        {
+            _showCheatsheet = false;
+            if (key == NavKey.Escape) return;
+        }
+
         if (_editingPin != null)
         {
             if (key == NavKey.Enter && shift) { _editingPin.Text += "\n"; GrowNoteIfNeeded(_editingPin); }
@@ -2572,6 +2683,12 @@ internal sealed partial class OverlayForm : Form
             if (c == '\b') { if (_editingPin.Text.Length > 0) _editingPin.Text = _editingPin.Text[..^1]; }
             else if (!char.IsControl(c)) _editingPin.Text += c;
             GrowNoteIfNeeded(_editingPin);
+            e.Handled = true;
+            return;
+        }
+        if (_open && e.KeyChar == '?')
+        {
+            _showCheatsheet = !_showCheatsheet;
             e.Handled = true;
             return;
         }
@@ -2803,7 +2920,11 @@ internal sealed partial class OverlayForm : Form
                 connFrom = _items[_connectFromIdx].WorldCenter;
                 connTo = _camera.ScreenToWorld(new Vector2(_lastMouse.X, _lastMouse.Y));
             }
-            _renderer!.Render(_camera, _items, _selected, _bitmapProvider!, commitFade, openFade,
+            _renderer!.ShowCheatsheet = _showCheatsheet && !drilled;
+            _renderer.ShowTutorial = _tutorialStep < TutorialStore.Done && !_showCheatsheet && !drilled;
+            _renderer.TutorialStep = _tutorialStep;
+            _renderer.TutorialSkipHover = _tutorialSkipHover;
+            _renderer.Render(_camera, _items, _selected, _bitmapProvider!, commitFade, openFade,
                 _captures?.WallpaperBitmap, _hoverIndex, _hoverClose, dt,
                 drilled ? null : _visiblePins, _hoverPin, _hoverPinClose, _editingPin?.Id, _resizing?.Id, _draw,
                 drilled ? -1 : _snapTarget,
@@ -2824,6 +2945,21 @@ internal sealed partial class OverlayForm : Form
     {
         if (_committing) return;
 
+        if (_tutorialClickSwallowed) { _tutorialClickSwallowed = false; return; }
+
+        if (_showCheatsheet) { _showCheatsheet = false; return; }
+        if (_tutorialStep < TutorialStore.Done && !Drilled && _renderer != null)
+        {
+            var panel = _renderer.TutorialPanelRect;
+            if (panel.Contains(e.Location))
+            {
+                if (e.Button == MouseButtons.Left && _renderer.TutorialSkipRect.Contains(e.Location))
+                    SkipTutorial();
+                _tutorialClickSwallowed = true;
+                return;
+            }
+        }
+
         if (AppTheme.ShowPaintButton && e.Button == MouseButtons.Left &&
             _renderer != null && _renderer.DrawToggleRect.Contains(e.Location))
         {
@@ -2831,7 +2967,7 @@ internal sealed partial class OverlayForm : Form
             return;
         }
 
-        if (_renderer != null && _renderer.ArrowRect.Contains(e.Location))
+        if (_renderer != null && _renderer.SettingsHitRect.Contains(e.Location))
         {
             ToggleSettings();
             return;
@@ -3050,6 +3186,7 @@ internal sealed partial class OverlayForm : Form
         UpdateBookmarkHover(e.Location);
         UpdateWidgetHover(e.Location);
         UpdateWidgetCursor(e.Location);
+        UpdateTutorialHover(e.Location);
         if (_draw.Active) { HandleDrawMove(e); return; }
 
         if (_connectMode) { _lastMouse = e.Location; Invalidate(); return; }
@@ -3191,6 +3328,7 @@ internal sealed partial class OverlayForm : Form
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
+        if (_tutorialClickSwallowed) { _tutorialClickSwallowed = false; return; }
         if (_draw.Active) { HandleDrawUp(); return; }
 
         if (_connectMode)
@@ -3211,7 +3349,7 @@ internal sealed partial class OverlayForm : Form
         {
             _widgetResizeDrag = false;
             _resizingWidgetId = null;
-            WidgetStore.Save(_widgets);
+            _widgetSaveDebounce.Schedule();
             return;
         }
 
@@ -3226,7 +3364,7 @@ internal sealed partial class OverlayForm : Form
             }
             _widgetDrag = -1;
             _widgetDragged = false;
-            WidgetStore.Save(_widgets);
+            _widgetSaveDebounce.Schedule();
             return;
         }
 
@@ -3258,7 +3396,7 @@ internal sealed partial class OverlayForm : Form
             return;
         }
 
-        if (_renderer != null && _renderer.ArrowRect.Contains(e.Location) && _tileDrag < 0 && !_dragged)
+        if (_renderer != null && _renderer.SettingsHitRect.Contains(e.Location) && _tileDrag < 0 && !_dragged)
             return;
 
         if (_tileDrag >= 0)
@@ -3373,6 +3511,7 @@ internal sealed partial class OverlayForm : Form
             foreach (var it in _items) Remember(it);
             if (_dragBefore != null)
                 _layoutHistory.Push(_dragBefore, LayoutOps.Snapshot(_items));
+            if (_tileDragMoved) CompleteTutorialStep(TutorialStep.DragTile);
             _dragBefore = null;
             _tileDrag = -1;
             _tileDragClickable = false;
@@ -3390,7 +3529,7 @@ internal sealed partial class OverlayForm : Form
         _dragged = false;
         if (wasDrag)
         {
-
+            CompleteTutorialStep(TutorialStep.PanCanvas);
             if (_dragVel.LengthSquared() > 400f) _camera.Flick(_dragVel);
             return;
         }
@@ -3435,6 +3574,8 @@ internal sealed partial class OverlayForm : Form
         if (disposing)
         {
             SetDesktopIconsHidden(false);
+            _drawSaveDebounce.Dispose();
+            _widgetSaveDebounce.Dispose();
             LayoutStore.Save(SavedPositions);
             SizeStore.Save(SavedSizes);
             PinStore.Save(_pins);

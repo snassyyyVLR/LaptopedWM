@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Windows.Forms;
 
 namespace LaptopedWM.Core;
@@ -12,6 +13,8 @@ internal static class UpdateInstaller
     private const int NewProcessVerifyMs = 15000;
     private const int MarkerPollMs = 100;
     private const int MarkerAliveRecheckMs = 200;
+    private const string AppExeFileName = "LaptopedWM.exe";
+    private const string AppProductName = "LaptopedWM";
 
     /// <summary>
     /// Environment variable through which the helper tells the freshly launched app where to write
@@ -58,6 +61,15 @@ internal static class UpdateInstaller
     /// makes the helper inherit this process's (possibly elevated) token.
     /// </summary>
     public static bool StartHelper(string downloadedExePath, string targetExePath, int currentPid)
+        => StartHelper(downloadedExePath, targetExePath, currentPid, expectedSha256Hex: null);
+
+    /// <summary>
+    /// Hardened overload. <paramref name="expectedSha256Hex"/> is the checksum verified at
+    /// download time; it is re-checked here and passed to the helper so the helper can re-verify
+    /// its own payload before touching the target. The payload is held open with FileShare.Read
+    /// across the verify/launch window so a same-user process cannot swap it in between.
+    /// </summary>
+    public static bool StartHelper(string downloadedExePath, string targetExePath, int currentPid, string? expectedSha256Hex)
     {
         try
         {
@@ -71,12 +83,28 @@ internal static class UpdateInstaller
                 Log.Write("UpdateInstaller.StartHelper: target exe path is empty");
                 return false;
             }
-            string targetDir = Path.GetDirectoryName(Path.GetFullPath(targetExePath))!;
-            if (!Directory.Exists(targetDir))
+            if (string.IsNullOrWhiteSpace(expectedSha256Hex) || !UpdateChecker.IsSha256Hex(expectedSha256Hex))
             {
-                Log.Write($"UpdateInstaller.StartHelper: target directory missing: {targetDir}");
+                Log.Write("UpdateInstaller.StartHelper: missing or invalid expected SHA-256; refusing to launch helper");
                 return false;
             }
+            string expectedHash = expectedSha256Hex.Trim().ToLowerInvariant();
+            string targetFull = Path.GetFullPath(targetExePath);
+            string? targetError = ValidateApplyTarget(targetExePath);
+            if (targetError != null)
+            {
+                Log.Write($"UpdateInstaller.StartHelper: rejected target {targetFull}: {targetError}");
+                return false;
+            }
+            // The app may only update itself; OverlayForm passes Environment.ProcessPath.
+            string? processPath = Environment.ProcessPath;
+            if (!string.IsNullOrWhiteSpace(processPath) &&
+                !string.Equals(Path.GetFullPath(processPath), targetFull, StringComparison.OrdinalIgnoreCase))
+            {
+                Log.Write($"UpdateInstaller.StartHelper: target {targetFull} is not the running app");
+                return false;
+            }
+            string targetDir = Path.GetDirectoryName(targetFull)!;
             if (currentPid <= 0)
             {
                 Log.Write("UpdateInstaller.StartHelper: invalid current pid");
@@ -85,21 +113,32 @@ internal static class UpdateInstaller
 
             UpdateChecker.CleanupStaleUpdateFiles();
 
-            var psi = new ProcessStartInfo
+            string actualHash;
+            using (var payload = new FileStream(downloadedExePath, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
-                FileName = downloadedExePath,
-                Arguments = $"--apply-update \"{targetExePath}\" {currentPid.ToString(CultureInfo.InvariantCulture)}",
-                UseShellExecute = false,
-                WorkingDirectory = targetDir,
-            };
-            Process? p = Process.Start(psi);
-            if (p == null)
-            {
-                Log.Write("UpdateInstaller.StartHelper: Process.Start returned null");
-                return false;
+                actualHash = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+                if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    Log.Write($"UpdateInstaller.StartHelper: downloaded payload checksum mismatch (expected {expectedHash}, got {actualHash}); aborting");
+                    return false;
+                }
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = downloadedExePath,
+                    Arguments = $"--apply-update \"{targetFull}\" {currentPid.ToString(CultureInfo.InvariantCulture)} {expectedHash}",
+                    UseShellExecute = false,
+                    WorkingDirectory = targetDir,
+                };
+                Process? p = Process.Start(psi);
+                if (p == null)
+                {
+                    Log.Write("UpdateInstaller.StartHelper: Process.Start returned null");
+                    return false;
+                }
+                Log.Write($"UpdateInstaller.StartHelper: launched update helper pid {p.Id} for target {targetFull}");
+                return true;
             }
-            Log.Write($"UpdateInstaller.StartHelper: launched update helper pid {p.Id} for target {targetExePath}");
-            return true;
         }
         catch (Exception ex)
         {
@@ -109,13 +148,90 @@ internal static class UpdateInstaller
     }
 
     /// <summary>
+    /// Returns null when <paramref name="targetExePath"/> is an acceptable update target,
+    /// otherwise a short rejection reason. The helper runs elevated from %TEMP% with a target
+    /// taken from its command line, so the target must be a full path to LaptopedWM.exe outside
+    /// temp/Windows/System32, whose existing file identifies itself as LaptopedWM. Portable
+    /// installs anywhere else (e.g. D:\Apps\LaptopedWM.exe) are allowed. The optional arguments
+    /// exist so tests can inject roots and a product-name reader without a real PE binary.
+    /// </summary>
+    internal static string? ValidateApplyTarget(string? targetExePath)
+        => ValidateApplyTarget(targetExePath, null, null, null, null);
+
+    internal static string? ValidateApplyTarget(
+        string? targetExePath,
+        string? tempRoot,
+        string? windowsRoot,
+        string? systemRoot,
+        Func<string, string?>? productNameReader)
+    {
+        if (string.IsNullOrWhiteSpace(targetExePath)) return "The update target path is missing.";
+        string trimmed = targetExePath.Trim();
+        if (!Path.IsPathFullyQualified(trimmed)) return "The update target path is not a full path.";
+        string full;
+        try { full = Path.GetFullPath(trimmed); }
+        catch (Exception ex) { return $"The update target path is invalid: {ex.Message}"; }
+        if (!string.Equals(Path.GetFileName(full), AppExeFileName, StringComparison.OrdinalIgnoreCase))
+            return "The update target file name must be LaptopedWM.exe.";
+        if (!IsAllowedTargetLocation(full, tempRoot, windowsRoot, systemRoot))
+            return "The update target is in a temporary or system directory.";
+        string? dir = Path.GetDirectoryName(full);
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+            return "The update target directory does not exist.";
+        if (!File.Exists(full))
+            return "The update target file does not exist.";
+        string? product;
+        try { product = productNameReader != null ? productNameReader(full) : ReadProductName(full); }
+        catch (Exception ex) { return $"The update target could not be inspected: {ex.Message}"; }
+        if (!string.Equals(product?.Trim(), AppProductName, StringComparison.Ordinal))
+            return "The update target is not a LaptopedWM executable.";
+        return null;
+    }
+
+    internal static bool IsAllowedTargetLocation(string fullPath, string? tempRoot, string? windowsRoot, string? systemRoot)
+    {
+        string temp = Path.GetFullPath(tempRoot ?? Path.GetTempPath());
+        string windows = Path.GetFullPath(windowsRoot ?? Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+        string system = Path.GetFullPath(systemRoot ?? Environment.SystemDirectory);
+        return !IsUnderDirectory(fullPath, temp)
+            && !IsUnderDirectory(fullPath, windows)
+            && !IsUnderDirectory(fullPath, system);
+    }
+
+    private static bool IsUnderDirectory(string fullPath, string dir)
+    {
+        string prefix = dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return fullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? ReadProductName(string filePath)
+    {
+        FileVersionInfo info = FileVersionInfo.GetVersionInfo(filePath);
+        return info.ProductName?.Trim();
+    }
+
+    private static string NormalizeExpectedSha256(string? expectedSha256Hex)
+    {
+        if (string.IsNullOrWhiteSpace(expectedSha256Hex))
+            throw new InvalidOperationException("The update helper was started without an expected SHA-256 checksum; update aborted.");
+        string trimmed = expectedSha256Hex.Trim();
+        if (!UpdateChecker.IsSha256Hex(trimmed))
+            throw new InvalidOperationException("The expected update checksum is not a valid SHA-256 hex digest; update aborted.");
+        return trimmed.ToLowerInvariant();
+    }
+
+    /// <summary>
     /// Runs inside the downloaded helper exe. Waits for the old instance to exit, backs up the
     /// current target to <c>targetExe + ".bak"</c>, copies the running helper over
     /// <paramref name="targetExePath"/>, then relaunches the app and waits for it to confirm
     /// startup. If the new app exits or never confirms within ~15 s, it is killed and the backup
-    /// is restored over the target.
+    /// is restored over the target. The target path is validated and the helper's own payload is
+    /// re-hashed against <paramref name="expectedSha256Hex"/> before anything on disk changes.
     /// </summary>
     public static void ApplyUpdate(string targetExePath, int oldPid)
+        => ApplyUpdate(targetExePath, oldPid, expectedSha256Hex: null);
+
+    public static void ApplyUpdate(string targetExePath, int oldPid, string? expectedSha256Hex)
     {
         string? targetDir = null;
         string? targetFull = null;
@@ -125,14 +241,15 @@ internal static class UpdateInstaller
         bool replacementAttempted = false;
         try
         {
-            if (string.IsNullOrWhiteSpace(targetExePath))
-                throw new InvalidOperationException("The update target path is missing.");
+            string? targetError = ValidateApplyTarget(targetExePath);
+            if (targetError != null)
+                throw new InvalidOperationException(targetError);
             targetFull = Path.GetFullPath(targetExePath);
             targetDir = Path.GetDirectoryName(targetFull);
             if (string.IsNullOrEmpty(targetDir))
                 throw new InvalidOperationException("The update target directory is missing.");
 
-            WaitForOldProcessExit(oldPid);
+            string expectedHash = NormalizeExpectedSha256(expectedSha256Hex);
 
             string? helperExe = Environment.ProcessPath;
             if (string.IsNullOrWhiteSpace(helperExe) || !File.Exists(helperExe))
@@ -143,6 +260,17 @@ internal static class UpdateInstaller
                 LaunchApp(targetFull, targetDir);
                 return;
             }
+
+            // The payload is this running helper exe. Re-hash it before touching the target so a
+            // swapped/replaced helper file never gets installed on the expected hash's authority.
+            string helperHash = UpdateChecker.ComputeSha256(helperExe);
+            if (!string.Equals(helperHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+            {
+                Log.Write($"UpdateInstaller.ApplyUpdate: helper checksum mismatch (expected {expectedHash}, got {helperHash}); aborting without modifying target");
+                throw new InvalidDataException("The update helper failed its integrity check, so the update was not installed.");
+            }
+
+            WaitForOldProcessExit(oldPid);
 
             if (!Directory.Exists(targetDir)) Directory.CreateDirectory(targetDir);
 
@@ -158,6 +286,9 @@ internal static class UpdateInstaller
             try
             {
                 File.Copy(helperExe, tmp, overwrite: true);
+                // Verify the staged copy before it replaces the target, so a corrupt or swapped
+                // helper never becomes the live app.
+                UpdateChecker.VerifyChecksum(tmp, expectedHash);
                 replacementAttempted = true;
                 ReplaceWithRetry(tmp, targetFull);
             }
@@ -166,6 +297,7 @@ internal static class UpdateInstaller
                 try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
                 throw;
             }
+            UpdateChecker.VerifyChecksum(targetFull, expectedHash);
 
             Log.Write($"UpdateInstaller.ApplyUpdate: replaced {targetFull}");
 

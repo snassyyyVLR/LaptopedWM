@@ -404,12 +404,45 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     Write-Host "Version: $Version (from LaptopedWM.csproj)"
 } else {
     $Version = $Version.Trim()
-    if ($Version -ne $csprojVersion) {
-        Write-Warning "LaptopedWM.csproj <Version> is '$csprojVersion' but release version is '$Version'. The exe file/product metadata will still say '$csprojVersion' unless the csproj is bumped."
-    }
 }
 if ($Version -notmatch '^\d+\.\d+\.\d+([-.+][0-9A-Za-z.-]+)?$') {
     throw "Invalid version '$Version'. Expected a SemVer-like version such as 1.6.0."
+}
+if ($Version -ne $csprojVersion) {
+    throw "Version mismatch: release version is '$Version' but LaptopedWM.csproj <Version> is '$csprojVersion'. Bump <Version> in LaptopedWM.csproj to '$Version' (or pass -Version $csprojVersion) before releasing."
+}
+
+# On GitHub Actions the release must be driven by a v<version> tag that matches the version.
+if ($env:GITHUB_ACTIONS -eq 'true') {
+    $refName = $env:GITHUB_REF_NAME
+    $refType = $env:GITHUB_REF_TYPE
+    if ($refType -ne 'tag' -or [string]::IsNullOrEmpty($refName) -or $refName -notmatch '^v(\d+\.\d+\.\d+(?:[-.+][0-9A-Za-z.-]+)?)$') {
+        throw "GitHub Actions run must be on a v<major>.<minor>.<patch> tag (GITHUB_REF_TYPE='$refType', GITHUB_REF_NAME='$refName')."
+    }
+    $tagVersion = $Matches[1]
+    if ($tagVersion -ne $Version) {
+        throw "Version mismatch: tag '$refName' implies '$tagVersion' but the release version is '$Version'."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:VERSION) -and $env:VERSION.Trim() -ne $Version) {
+        throw "Version mismatch: workflow VERSION '$($env:VERSION.Trim())' differs from the release version '$Version'."
+    }
+    Write-Ok "Tag $refName matches release version $Version"
+}
+
+# installer.iss AppVersion must match too (checked even with -SkipBuild or -SkipInstaller).
+if (Test-Path -LiteralPath $IssPath -PathType Leaf) {
+    $issText = Get-Content -Raw -LiteralPath $IssPath
+    $avMatch = [regex]::Match($issText, '(?im)^\s*AppVersion\s*=\s*([^\r\n;]+)')
+    if (-not $avMatch.Success) {
+        throw "Could not read AppVersion from installer.iss ($IssPath); cannot verify the installer version."
+    }
+    $issVersion = $avMatch.Groups[1].Value.Trim()
+    if ($issVersion -ne $Version) {
+        throw "Version mismatch: installer.iss AppVersion is '$issVersion' but the release version is '$Version'. Update AppVersion in installer.iss before releasing."
+    }
+    Write-Ok "installer.iss AppVersion matches $Version"
+} else {
+    Write-Warning "installer.iss not found at $IssPath; AppVersion not verified."
 }
 
 Write-Host "LaptopedWM release script: version $Version"
@@ -623,19 +656,6 @@ try {
         if (-not (Test-Path -LiteralPath $IssPath -PathType Leaf)) {
             Write-Warning "installer.iss not found at $IssPath - installer build skipped."
         } else {
-            $issText = Get-Content -Raw -LiteralPath $IssPath
-            $avMatch = [regex]::Match($issText, '(?im)^\s*AppVersion\s*=\s*([^\r\n;]+)')
-            if (-not $avMatch.Success) {
-                Write-Warning "Could not read AppVersion from installer.iss; installer metadata version not verified."
-            } else {
-                $issVersion = $avMatch.Groups[1].Value.Trim()
-                if ($issVersion -ne $Version) {
-                    Write-Warning "installer.iss AppVersion is '$issVersion' but the release version is '$Version'. Update installer.iss before releasing so Programs & Features shows the right version."
-                } else {
-                    Write-Ok "installer.iss AppVersion matches $Version"
-                }
-            }
-
             Sync-InstallerSourceExe -IssPath $IssPath -RepoRoot $RepoRoot -SourceExe $installerSourceExe
 
             $iscc = Find-Iscc

@@ -9,15 +9,25 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        // Uninstall/repair mode: restore Windows touchpad gesture values from an orphaned backup.
+        // Handled before the mutex because the app may still be exiting when the uninstaller runs.
+        if (args.Length >= 1 && args[0] == "--restore-touchpad")
+        {
+            Native.SystemTouchpadSettings.RecoverStaleTakeover();
+            return;
+        }
+
         // Update helper mode: this process was launched from the downloaded exe as
-        // `--apply-update "<targetExePath>" <oldPid>`. Handle it before the single-instance
-        // mutex (the old instance may still be exiting) and before normal UI initialization.
+        // `--apply-update "<targetExePath>" <oldPid> <sha256>`. Handle it before the
+        // single-instance mutex (the old instance may still be exiting) and before normal UI
+        // initialization.
         if (args.Length >= 2 && args[0] == "--apply-update")
         {
             string targetPath = args[1];
             int oldPid = -1;
             if (args.Length >= 3) int.TryParse(args[2], out oldPid);
-            UpdateInstaller.ApplyUpdate(targetPath, oldPid);
+            string? expectedSha = args.Length >= 4 ? args[3] : null;
+            UpdateInstaller.ApplyUpdate(targetPath, oldPid, expectedSha);
             return;
         }
 
@@ -25,6 +35,11 @@ internal static class Program
         // and the touchpad gesture controller.
         using var singleInstance = new Mutex(true, @"Local\LaptopedWM.SingleInstance", out bool isNew);
         if (!isNew) return;
+
+        // A backup left behind means a previous run died before restoring the user's gesture
+        // settings; repair them now. OverlayForm will re-apply takeover (with a fresh backup) if
+        // it is enabled in the theme.
+        Native.SystemTouchpadSettings.RecoverStaleTakeover();
 
         ApplicationConfiguration.Initialize();
         LegacyDataMigration.Run();

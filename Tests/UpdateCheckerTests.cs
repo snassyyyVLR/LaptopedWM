@@ -271,81 +271,114 @@ public class UpdateCheckerTests
         Assert.False(UpdateChecker.IsSkippedTag("v1.6.0", ""));
         Assert.False(UpdateChecker.IsSkippedTag("v1.6.0", null));
     }
-}
 
-public class UpdateInstallerTests
-{
+    // ---------- Unique update download destinations / stale cleanup ----------
+
     [Fact]
-    public void SignalStartupSuccessWritesGuardMarkerFromEnvVar()
+    public void NewUpdateDownloadPathIsUniqueTempExe()
     {
-        string? previous = Environment.GetEnvironmentVariable(UpdateInstaller.GuardEnvVar);
-        string marker = Path.Combine(Path.GetTempPath(), $"LaptopedWM-update-ok-{Guid.NewGuid():N}.txt");
-        try
-        {
-            Assert.False(File.Exists(marker));
-            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, marker);
-            UpdateInstaller.SignalStartupSuccess();
-            Assert.True(File.Exists(marker));
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, previous);
-            try { if (File.Exists(marker)) File.Delete(marker); } catch { }
-        }
+        string a = UpdateChecker.NewUpdateDownloadPath();
+        string b = UpdateChecker.NewUpdateDownloadPath();
+
+        Assert.NotEqual(a, b);
+        string tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
+        Assert.Equal(tempRoot, Path.GetFullPath(Path.GetDirectoryName(a)!).TrimEnd(Path.DirectorySeparatorChar));
+        Assert.Equal(".exe", Path.GetExtension(a));
+        Assert.True(UpdateChecker.IsUpdateDownloadFileName(a));
+        // The old versioned name still matches too, so stale cleanup covers old artifacts.
+        Assert.True(UpdateChecker.IsUpdateDownloadFileName("LaptopedWM-update-1.7.2.exe"));
     }
 
     [Fact]
-    public void SignalStartupSuccessCreatesMissingMarkerDirectory()
+    public void IsUpdateDownloadFileNameOnlyMatchesPayloads()
     {
-        string? previous = Environment.GetEnvironmentVariable(UpdateInstaller.GuardEnvVar);
-        string dir = Path.Combine(Path.GetTempPath(), $"LaptopedWM-guard-{Guid.NewGuid():N}");
-        string marker = Path.Combine(dir, "update-ok.txt");
-        try
-        {
-            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, marker);
-            UpdateInstaller.SignalStartupSuccess();
-            Assert.True(File.Exists(marker));
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, previous);
-            try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
-        }
+        Assert.True(UpdateChecker.IsUpdateDownloadFileName("LaptopedWM-update-abc123.exe"));
+        Assert.True(UpdateChecker.IsUpdateDownloadFileName("laptopedwm-update-ABC.EXE"));
+        Assert.False(UpdateChecker.IsUpdateDownloadFileName("LaptopedWM-update-ok-abc.txt"));
+        Assert.False(UpdateChecker.IsUpdateDownloadFileName("LaptopedWM-update-abc.tmp"));
+        Assert.False(UpdateChecker.IsUpdateDownloadFileName("LaptopedWM-update-.exe"));
+        Assert.False(UpdateChecker.IsUpdateDownloadFileName("other.exe"));
+        Assert.False(UpdateChecker.IsUpdateDownloadFileName(null));
+        Assert.False(UpdateChecker.IsUpdateDownloadFileName(""));
     }
 
     [Fact]
-    public void SignalStartupSuccessIsNoOpWithoutEnvVar()
+    public void CleanupStaleUpdateFilesRemovesOnlyOldPayloads()
     {
-        string? previous = Environment.GetEnvironmentVariable(UpdateInstaller.GuardEnvVar);
+        string temp = Path.GetTempPath();
+        string id = Guid.NewGuid().ToString("N");
+        string oldExe = Path.Combine(temp, $"LaptopedWM-update-old-{id}.exe");
+        string freshExe = Path.Combine(temp, $"LaptopedWM-update-fresh-{id}.exe");
+        string oldMarker = Path.Combine(temp, $"LaptopedWM-update-ok-{id}.txt");
         try
         {
-            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, null);
-            UpdateInstaller.SignalStartupSuccess();
-            UpdateInstaller.SignalStartupSuccess(null);
-            UpdateInstaller.SignalStartupSuccess("   ");
+            File.WriteAllText(oldExe, "old");
+            File.WriteAllText(freshExe, "fresh");
+            File.WriteAllText(oldMarker, "marker");
+            DateTime old = DateTime.UtcNow.AddHours(-3);
+            File.SetLastWriteTimeUtc(oldExe, old);
+            File.SetLastWriteTimeUtc(oldMarker, old);
+
+            UpdateChecker.CleanupStaleUpdateFiles(TimeSpan.FromHours(1));
+
+            Assert.False(File.Exists(oldExe));
+            Assert.True(File.Exists(freshExe));
+            Assert.True(File.Exists(oldMarker));
         }
         finally
         {
-            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, previous);
+            foreach (string f in new[] { oldExe, freshExe, oldMarker })
+            {
+                try { if (File.Exists(f)) File.Delete(f); } catch { }
+            }
         }
     }
 
+    // ---------- Hash comparison ----------
+
     [Fact]
-    public void SignalStartupSuccessLogsAndDoesNotThrowForInvalidPath()
+    public void VerifyChecksumDetectsSwappedFileContent()
     {
-        string? previous = Environment.GetEnvironmentVariable(UpdateInstaller.GuardEnvVar);
-        string dir = Path.Combine(Path.GetTempPath(), $"LaptopedWM-guard-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(dir);
+        string dir = NewTempDir();
+        string original = Path.Combine(dir, "original.exe");
+        string swapped = Path.Combine(dir, "swapped.exe");
         try
         {
-            // A directory path cannot be written as a file: must be swallowed and logged.
-            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, dir);
-            UpdateInstaller.SignalStartupSuccess();
+            File.WriteAllBytes(original, new byte[] { 1, 2, 3, 4 });
+            File.WriteAllBytes(swapped, new byte[] { 1, 2, 3, 5 });
+            string expected = UpdateChecker.ComputeSha256(original);
+            string other = UpdateChecker.ComputeSha256(swapped);
+            Assert.NotEqual(expected, other);
+
+            UpdateChecker.VerifyChecksum(original, expected);
+            Assert.Throws<InvalidDataException>(() => UpdateChecker.VerifyChecksum(swapped, expected));
         }
-        finally
+        finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+    }
+
+    [Fact]
+    public void VerifyChecksumRejectsMissingOrMalformedHash()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"LaptopedWM-verify-{Guid.NewGuid():N}.tmp");
+        try
         {
-            Environment.SetEnvironmentVariable(UpdateInstaller.GuardEnvVar, previous);
-            try { Directory.Delete(dir, recursive: true); } catch { }
+            File.WriteAllText(path, "abc");
+            Assert.Throws<InvalidOperationException>(() => UpdateChecker.VerifyChecksum(path, ""));
+            Assert.Throws<InvalidOperationException>(() => UpdateChecker.VerifyChecksum(path, "   "));
+            Assert.Throws<InvalidDataException>(() => UpdateChecker.VerifyChecksum(path, "not-a-hash"));
         }
+        finally { if (File.Exists(path)) File.Delete(path); }
+    }
+
+    [Fact]
+    public void IsSha256HexAcceptsOnlyFullHexDigests()
+    {
+        Assert.True(UpdateChecker.IsSha256Hex(HashA));
+        Assert.True(UpdateChecker.IsSha256Hex("  " + HashA.ToUpperInvariant() + "  "));
+        Assert.False(UpdateChecker.IsSha256Hex(null));
+        Assert.False(UpdateChecker.IsSha256Hex(""));
+        Assert.False(UpdateChecker.IsSha256Hex("abc"));
+        Assert.False(UpdateChecker.IsSha256Hex(new string('z', 64)));
+        Assert.False(UpdateChecker.IsSha256Hex(HashA + "0"));
     }
 }

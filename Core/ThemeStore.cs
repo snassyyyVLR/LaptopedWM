@@ -31,7 +31,7 @@ internal static class ThemeStore
         try
         {
             Directory.CreateDirectory(Dir);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(theme));
+            AtomicFile.WriteAllText(FilePath, JsonSerializer.Serialize(theme));
         }
         catch (Exception ex)
         {

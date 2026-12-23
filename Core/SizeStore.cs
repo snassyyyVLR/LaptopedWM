@@ -37,7 +37,7 @@ internal static class SizeStore
             var raw = new Dictionary<string, float[]>();
             foreach (var (k, v) in sizes)
                 raw[k] = new[] { v.X, v.Y };
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(raw));
+            AtomicFile.WriteAllText(FilePath, JsonSerializer.Serialize(raw));
         }
         catch (Exception ex)
         {

@@ -37,7 +37,7 @@ internal static class LayoutStore
             var raw = new Dictionary<string, float[]>();
             foreach (var (k, v) in positions)
                 raw[k] = new[] { v.X, v.Y };
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(raw));
+            AtomicFile.WriteAllText(FilePath, JsonSerializer.Serialize(raw));
         }
         catch (Exception ex)
         {

@@ -36,7 +36,7 @@ internal static class WorkspaceStore
             foreach (var ws in workspaces)
             {
                 keep.Add(ws.Id);
-                File.WriteAllText(Path.Combine(Dir, ws.Id + ".json"), JsonSerializer.Serialize(ws));
+                AtomicFile.WriteAllText(Path.Combine(Dir, ws.Id + ".json"), JsonSerializer.Serialize(ws));
             }
             foreach (var file in Directory.GetFiles(Dir, "*.json"))
             {

@@ -4,9 +4,12 @@ namespace LaptopedWM.Core;
 
 internal static class AutoStart
 {
-    private const string TaskName = "LaptopedWMSwitcher";
+    // Must match the /TN name removed by installer.iss [UninstallRun].
+    public const string TaskName = "LaptopedWMSwitcher";
 
     public static bool IsEnabled() => Run($"/Query /TN \"{TaskName}\"") == 0;
+
+    public static void Disable() => SetEnabled(false);
 
     public static void SetEnabled(bool enabled)
     {

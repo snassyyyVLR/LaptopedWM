@@ -37,7 +37,7 @@ internal static class WidgetStore
         try
         {
             Directory.CreateDirectory(Dir);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(widgets));
+            AtomicFile.WriteAllText(FilePath, JsonSerializer.Serialize(widgets));
         }
         catch (Exception ex) { Log.Ex("WidgetStore.Save", ex); }
     }

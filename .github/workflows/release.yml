@@ -22,6 +22,14 @@ on:
 permissions:
   contents: write
 
+# Serialize tag releases so two tags pushed close together cannot race `gh release create`.
+# cancel-in-progress is false so a release that already started is never cancelled mid-publish.
+# GitHub keeps only one pending run per group: if a third tag is pushed while one release runs
+# and another is pending, the pending one is cancelled and must be re-run afterwards.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   release:
     name: Build and draft release
@@ -30,12 +38,16 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup .NET 9
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: '9.0.x'
+          cache: true
+          cache-dependency-path: |
+            LaptopedWM.csproj
+            Tests/LaptopedWM.Tests.csproj
 
       - name: Install Inno Setup 6
         shell: pwsh
@@ -120,7 +132,7 @@ jobs:
           }
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: LaptopedWM-v${{ env.VERSION }}
           path: |

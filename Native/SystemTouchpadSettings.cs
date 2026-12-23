@@ -63,37 +63,80 @@ internal static class SystemTouchpadSettings
     {
         try
         {
-            if (!File.Exists(BackupPath))
-            {
-                TakeoverActive = false;
-                return;
-            }
-
-            Dictionary<string, string> backup = LoadBackup();
-            using (RegistryKey? key = Registry.CurrentUser.OpenSubKey(KeyPath, writable: true))
-            {
-                if (key != null)
-                {
-                    foreach ((string name, string saved) in backup)
-                    {
-                        if (saved.Equals("missing", StringComparison.OrdinalIgnoreCase))
-                            key.DeleteValue(name, throwOnMissingValue: false);
-                        else if (int.TryParse(saved, out int value))
-                            key.SetValue(name, value, RegistryValueKind.DWord);
-                        else
-                            key.DeleteValue(name, throwOnMissingValue: false);
-                    }
-                }
-            }
-
-            File.Delete(BackupPath);
-            TakeoverActive = false;
-            Core.Log.Write($"Touchpad: restored Windows touchpad settings ({string.Join(", ", backup.Select(kv => $"{kv.Key}={kv.Value}"))})");
-            NotifyShellSettingsChanged();
+            RestoreBackup(staleRecovery: false);
         }
         catch (Exception ex)
         {
             Core.Log.Ex("SystemTouchpadSettings.Restore", ex);
+        }
+    }
+
+    /// <summary>
+    /// Startup self-heal for a crashed/force-killed/power-loss run that left the takeover backup
+    /// behind: restores the backed-up registry values and deletes the backup, before the normal
+    /// startup takeover captures a fresh backup of the true original values. Safe to call on every
+    /// startup: returns false and does nothing when no backup exists. Returns true when a stale
+    /// backup was restored.
+    /// </summary>
+    public static bool RecoverStaleTakeover()
+    {
+        try
+        {
+            return RestoreBackup(staleRecovery: true);
+        }
+        catch (Exception ex)
+        {
+            Core.Log.Ex("SystemTouchpadSettings.RecoverStaleTakeover", ex);
+            return false;
+        }
+    }
+
+    private static bool RestoreBackup(bool staleRecovery) =>
+        RestoreFromFile(BackupPath, ApplyBackupToRegistry, NotifyShellSettingsChanged,
+            message => Core.Log.Write(message), staleRecovery);
+
+    /// <summary>
+    /// Restores the backup at <paramref name="backupPath"/> through <paramref name="applyBackup"/>,
+    /// then deletes it. Returns false (and logs nothing) when there is no backup. Internal so tests
+    /// can exercise the file lifecycle without touching the real registry or %APPDATA% backup.
+    /// </summary>
+    internal static bool RestoreFromFile(
+        string backupPath,
+        Action<IReadOnlyDictionary<string, string>> applyBackup,
+        Action notify,
+        Action<string> log,
+        bool staleRecovery)
+    {
+        if (!File.Exists(backupPath))
+        {
+            TakeoverActive = false;
+            return false;
+        }
+
+        Dictionary<string, string> backup = LoadBackup(backupPath);
+        applyBackup(backup);
+        File.Delete(backupPath);
+        TakeoverActive = false;
+        string values = string.Join(", ", backup.Select(kv => $"{kv.Key}={kv.Value}"));
+        log(staleRecovery
+            ? $"Touchpad: recovered stale touchpad settings backup from a previous run ({values})"
+            : $"Touchpad: restored Windows touchpad settings ({values})");
+        notify();
+        return true;
+    }
+
+    private static void ApplyBackupToRegistry(IReadOnlyDictionary<string, string> backup)
+    {
+        using RegistryKey? key = Registry.CurrentUser.OpenSubKey(KeyPath, writable: true);
+        if (key == null) return;
+        foreach ((string name, string saved) in backup)
+        {
+            if (saved.Equals("missing", StringComparison.OrdinalIgnoreCase))
+                key.DeleteValue(name, throwOnMissingValue: false);
+            else if (int.TryParse(saved, out int value))
+                key.SetValue(name, value, RegistryValueKind.DWord);
+            else
+                key.DeleteValue(name, throwOnMissingValue: false);
         }
     }
 
@@ -169,40 +212,51 @@ internal static class SystemTouchpadSettings
         }
     }
 
-    private static Dictionary<string, string> LoadBackup()
+    internal static Dictionary<string, string> ParseBackupText(string text)
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (!File.Exists(BackupPath)) return result;
+        text = text.Trim();
+        if (text.Length == 0) return result;
+        // Legacy single-value format: the file held only the three-finger slide value.
+        if (!text.Contains('='))
+        {
+            result[ThreeFingerSlide] = text;
+            return result;
+        }
+        foreach (string line in text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = line.IndexOf('=');
+            if (eq <= 0) continue;
+            string name = line[..eq].Trim();
+            string value = line[(eq + 1)..].Trim();
+            if (name.Length > 0 && value.Length > 0) result[name] = value;
+        }
+        return result;
+    }
+
+    internal static string FormatBackupText(IEnumerable<KeyValuePair<string, string>> backup) =>
+        string.Join(Environment.NewLine, backup.Select(kv => $"{kv.Key}={kv.Value}")) + Environment.NewLine;
+
+    private static Dictionary<string, string> LoadBackup() => LoadBackup(BackupPath);
+
+    private static Dictionary<string, string> LoadBackup(string path)
+    {
+        if (!File.Exists(path)) return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            string text = File.ReadAllText(BackupPath).Trim();
-            if (text.Length == 0) return result;
-            if (!text.Contains('='))
-            {
-                result[ThreeFingerSlide] = text;
-                return result;
-            }
-            foreach (string line in text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-            {
-                int eq = line.IndexOf('=');
-                if (eq <= 0) continue;
-                string name = line[..eq].Trim();
-                string value = line[(eq + 1)..].Trim();
-                if (name.Length > 0 && value.Length > 0) result[name] = value;
-            }
+            return ParseBackupText(File.ReadAllText(path));
         }
         catch (Exception ex)
         {
             Core.Log.Ex("SystemTouchpadSettings.LoadBackup", ex);
+            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         }
-        return result;
     }
 
     private static void WriteBackup(Dictionary<string, string> backup)
     {
         Directory.CreateDirectory(Dir);
-        string text = string.Join(Environment.NewLine, backup.Select(kv => $"{kv.Key}={kv.Value}"));
-        File.WriteAllText(BackupPath, text + Environment.NewLine);
+        File.WriteAllText(BackupPath, FormatBackupText(backup));
     }
 
     // ---------------------------------------------------------------------------------------

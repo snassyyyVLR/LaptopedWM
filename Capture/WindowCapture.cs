@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Windows.Foundation;
 using Windows.Graphics;
 using Windows.Graphics.Capture;
 using Windows.Graphics.DirectX;
@@ -39,7 +40,10 @@ internal sealed class WindowCapture : IDisposable
 
     private bool _hasPending, _hasGood, _probePending, _pendingBlack;
     private bool _disposed;
-    private bool _closed;
+    // Written by the WinRT Closed callback (capture thread) and read on the UI thread.
+    private volatile bool _closed;
+    private readonly TypedEventHandler<GraphicsCaptureItem, object> _closedHandler;
+    private int _closedHandlerAttached;
     private int _emptyUpdates;
 
     public ID2D1Bitmap? Bitmap => _goodBitmap;
@@ -114,9 +118,30 @@ internal sealed class WindowCapture : IDisposable
         if (size.Width <= 0) size.Width = 1;
         if (size.Height <= 0) size.Height = 1;
         _poolSize = size;
-        _item.Closed += (_, _) => _closed = true;
+        _closedHandler = OnItemClosed;
+        AttachClosedHandler();
 
         StartSession();
+    }
+
+    // Runs on a WinRT/capture thread: only publish the flag, never touch D3D/WGC objects that
+    // the UI thread may already have disposed.
+    private void OnItemClosed(GraphicsCaptureItem sender, object args)
+    {
+        _closed = true;
+    }
+
+    private void AttachClosedHandler()
+    {
+        if (Interlocked.Exchange(ref _closedHandlerAttached, 1) != 0) return;
+        try { _item.Closed += _closedHandler; }
+        catch { Interlocked.Exchange(ref _closedHandlerAttached, 0); }
+    }
+
+    private void DetachClosedHandler()
+    {
+        if (Interlocked.Exchange(ref _closedHandlerAttached, 0) == 0) return;
+        try { _item.Closed -= _closedHandler; } catch { }
     }
 
     private void StartSession()
@@ -149,10 +174,13 @@ internal sealed class WindowCapture : IDisposable
     {
         if (_disposed || _paused) return;
         _paused = true;
+        DetachClosedHandler();
         try { _session?.Dispose(); } catch { }
         try { _pool?.Dispose(); } catch { }
         _session = null;
         _pool = null;
+        // Closed can fire while we are not listening; remember a dead window so Resume stays a no-op.
+        if (!_closed && !NativeMethods.IsWindow(Hwnd)) _closed = true;
 
         // Keep the last good frame bitmap for an instant reopen, but release the scratch
         // textures/frame pool while hidden so background VRAM/CPU stays low.
@@ -170,6 +198,8 @@ internal sealed class WindowCapture : IDisposable
         if (_disposed || !_paused) return;
         _paused = false;
         if (_closed) return;
+        if (!NativeMethods.IsWindow(Hwnd)) { _closed = true; return; }
+        AttachClosedHandler();
         try { StartSession(); } catch (Exception ex) { Core.Log.Ex("Resume capture", ex); }
     }
 
@@ -178,6 +208,8 @@ internal sealed class WindowCapture : IDisposable
         if (_disposed) return;
         _paused = false;
         if (_closed) return;
+        if (!NativeMethods.IsWindow(Hwnd)) { _closed = true; return; }
+        AttachClosedHandler();
         try { _session?.Dispose(); } catch { }
         try { _pool?.Dispose(); } catch { }
         _session = null;
@@ -507,12 +539,18 @@ internal sealed class WindowCapture : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        DetachClosedHandler();
         try { _session?.Dispose(); } catch { }
         try { _pool?.Dispose(); } catch { }
-        _goodBitmap?.Dispose();
-        _goodTargetBitmap?.Dispose();
-        _pending?.Dispose();
-        _good?.Dispose();
-        _probe?.Dispose();
+        _session = null;
+        _pool = null;
+        _goodBitmap?.Dispose(); _goodBitmap = null;
+        _goodTargetBitmap?.Dispose(); _goodTargetBitmap = null;
+        _pending?.Dispose(); _pending = null;
+        _good?.Dispose(); _good = null;
+        _probe?.Dispose(); _probe = null;
+        _hasPending = false;
+        _probePending = false;
+        _hasGood = false;
     }
 }

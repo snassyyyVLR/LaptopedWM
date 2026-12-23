@@ -26,6 +26,7 @@ internal sealed class SettingsForm : Form, IMessageFilter
 
     private readonly System.Windows.Forms.Timer _slide = new() { Interval = 15 };
     private readonly Stopwatch _slideClock = new();
+    private readonly DebouncedAction _themeSave;
     private int _targetLeft, _startLeft;
 
     public SettingsForm(Theme theme, AltTabHook hook)
@@ -33,6 +34,7 @@ internal sealed class SettingsForm : Form, IMessageFilter
         _theme = theme;
         _hook = hook;
         _hook.HotkeyCaptured += OnHotkeyCaptured;
+        _themeSave = new DebouncedAction(350, () => ThemeStore.Save(_theme));
 
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
@@ -71,6 +73,7 @@ internal sealed class SettingsForm : Form, IMessageFilter
         Application.RemoveMessageFilter(this);
         _hook.HotkeyCaptured -= OnHotkeyCaptured;
         _hook.Capturing = false;
+        _themeSave.Dispose();
         base.OnFormClosed(e);
     }
 
@@ -588,7 +591,7 @@ internal sealed class SettingsForm : Form, IMessageFilter
         y += 42;
     }
 
-    private void Emit() { Changed?.Invoke(); ThemeStore.Save(_theme); }
+    private void Emit() { Changed?.Invoke(); _themeSave.Schedule(); }
 
     private static Color FromRgb(int rgb) => Color.FromArgb((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
     private static int ToRgb(Color c) => (c.R << 16) | (c.G << 8) | c.B;

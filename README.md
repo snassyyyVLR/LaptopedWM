@@ -40,6 +40,9 @@ previews, then switch, stack, arrange, annotate, and snap them however you want.
   settings, saves state, and terminates the process immediately, releasing the single-instance
   lock. The installer stops any running installed or portable `LaptopedWM.exe` before replacing
   the files and launching the new copy.
+- **First-run tutorial.** The first time the overlay is used, a short interactive tutorial walks
+  through dragging a tile, panning, switching windows, and closing/reopening the canvas (with a
+  **Skip tutorial** button). Press `?` any time for the gesture cheatsheet.
 - **Bookmark bar.** Saved views appear as clickable `★ 1`–`★ 4` chips at the top of the overlay;
   `+ Bookmark` saves the current view. Right-click anywhere on the canvas or a tile and choose
   **Bookmark this view** to add one without remembering a shortcut.
@@ -165,6 +168,7 @@ redoes it. Click a tile to switch to it. Drag empty canvas to pan.
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Redo tile layout change |
 | `Enter` / click | Switch to the selected window |
 | `Esc` | Close the overlay / leave drill-down / cancel |
+| `?` | Toggle the gesture cheatsheet |
 | `F12` / `PrintScreen` | Save a screenshot to `Pictures\LaptopedWM` |
 
 ### Trackpad settings
@@ -220,6 +224,7 @@ Right-click the LaptopedWM tray icon:
 
 - **Check for updates…** — checks GitHub Releases immediately, even if automatic notifications
   were previously disabled.
+- **Settings…** — opens the overlay's settings panel directly from the tray.
 - **Exit** — hides the overlay and settings, restores touchpad settings, saves state, and
   terminates the process immediately so the single-instance lock is released and the app can be
   launched again right away.
@@ -330,7 +335,11 @@ Laptop input adds:
   helper-based self-replace, and restart.
 - `Core/ShortcutResolver.cs` + `Core/Theme.cs` — configurable shortcut bindings and gesture toggles.
 - `Core/LayoutHistory.cs` — grid-snap helper and undo/redo layout history.
-- `.github/workflows/release.yml` — tested, optionally signed draft releases on `v*` tags.
+- `.github/workflows/ci.yml` + `.github/workflows/release.yml` — push/PR build+test CI and
+  tested, optionally signed draft releases on `v*` tags.
+- `Core/AtomicFile.cs` — temp-file + atomic replace + `.bak` writes shared by every persistent store;
+  `Core/DebouncedAction.cs` coalesces rapid settings/drawing/widget saves.
+- `Core/Log.cs` — rotating log (2 MB, two backups) with exception stack traces.
 - `Core/DesktopShelf.cs` + `WindowScanner.ScanOtherDesktops` — cross-desktop preview groups and
   layout; `Renderer.DrawDesktopLabels` draws the group headings.
 - `Core/ViewStateStore.cs` — persisted bookmark positions in `%APPDATA%\LaptopedWM\viewstate.json`.

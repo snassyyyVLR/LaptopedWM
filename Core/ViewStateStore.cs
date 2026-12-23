@@ -80,7 +80,7 @@ internal static class ViewStateStore
             string file = path ?? FilePath;
             string? dir = Path.GetDirectoryName(file);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(file, JsonSerializer.Serialize(data, Options));
+            AtomicFile.WriteAllText(file, JsonSerializer.Serialize(data, Options));
         }
         catch (Exception ex)
         {
