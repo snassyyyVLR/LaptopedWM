@@ -181,6 +181,15 @@ internal sealed class CaptureManager : IDisposable
         catch (Exception ex) { Core.Log.Ex("Rebuild capture", ex); }
     }
 
+    /// <summary>Recreates a single capture after the real window changed size (frame pool matches
+    /// the old window size, so a live resize needs a fresh session).</summary>
+    public void RefreshWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !_caps.ContainsKey(hwnd)) return;
+        _healAttempts[hwnd] = 0;
+        Rebuild(hwnd);
+    }
+
     public void SetWallpaper(IntPtr hwnd)
     {
         if (hwnd == _wallpaperHwnd && _wallpaper != null) return;

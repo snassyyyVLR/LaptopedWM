@@ -114,6 +114,17 @@ internal static class WindowScanner
 
     public static string AppKeyForWindow(IntPtr hwnd) => $"{ProcessNameOf(hwnd)}|{GetClass(hwnd)}";
 
+    public static int ProcessIdOf(IntPtr hwnd)
+    {
+        try
+        {
+            if (hwnd == IntPtr.Zero) return 0;
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            return (int)pid;
+        }
+        catch { return 0; }
+    }
+
     /// <summary>Per-desktop snapshot key for an arbitrary window (used when refreshing the
     /// foreground window's snapshot after a desktop switch or app focus change).</summary>
     public static string SnapshotKeyForWindow(IntPtr hwnd)

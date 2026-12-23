@@ -133,6 +133,11 @@ internal sealed class Renderer : IDisposable
     public int TutorialStep { get; set; }
     public bool TutorialSkipHover { get; set; }
 
+    // Set by OverlayForm before Render: suspended-app placeholders drawn in world space.
+    // HoverStandIn is the index into StandIns under the pointer, or -1 for none.
+    public IReadOnlyList<StandIn>? StandIns { get; set; }
+    public int HoverStandIn { get; set; } = -1;
+
     private static readonly string[] CheatsheetLines =
     {
         "3-finger swipe left / right — switch windows",
@@ -529,6 +534,9 @@ internal sealed class Renderer : IDisposable
                 SetDyn(Theme.Rgb(150, 160, 178), 0.85f * globalOpacity);
                 _d2d.DrawLine(connectFrom.Value, connectTo.Value, _dyn, 3f / MathF.Max(camera.Zoom, 0.01f), _roundStroke);
             }
+
+            if (StandIns != null && StandIns.Count > 0)
+                DrawStandInsWorld(StandIns, HoverStandIn, otherOpacity);
 
             if (widgets != null && widgets.Count > 0)
                 DrawWidgetsWorld(camera, widgets, hoverWidgetIndex, otherOpacity, media);
@@ -1322,6 +1330,108 @@ internal sealed class Renderer : IDisposable
         catch (Exception ex) { Core.Log.Ex("GetPathIcon", ex); result = null; }
         _pathIcons[path] = result;
         return result;
+    }
+
+    private void DrawStandInsWorld(IReadOnlyList<StandIn> standIns, int hoverIndex, float opacity)
+    {
+        if (opacity <= 0.01f) return;
+        for (int i = 0; i < standIns.Count; i++)
+        {
+            StandIn s = standIns[i];
+            if (s == null) continue;
+            float w = MathF.Max(1f, s.W), h = MathF.Max(1f, s.H);
+            float minSide = MathF.Min(w, h);
+            var rect = new Rect(s.X, s.Y, w, h);
+            const float radius = 14f;
+            var rr = new RoundedRectangle { Rect = rect, RadiusX = radius, RadiusY = radius };
+            bool hovered = i == hoverIndex;
+
+            SetDyn(Theme.Rgb(22, 24, 31), 0.94f * opacity);
+            _d2d.FillRoundedRectangle(rr, _dyn);
+            if (hovered)
+            {
+                _borderSel.Opacity = opacity;
+                _d2d.DrawRoundedRectangle(rr, _borderSel, 2.0f);
+                _borderSel.Opacity = 1f;
+            }
+            else
+            {
+                SetDyn(Theme.Rgb(120, 130, 152), 0.5f * opacity);
+                _d2d.DrawRoundedRectangle(rr, _dyn, 1.1f);
+            }
+
+            float titleSize = Math.Clamp(minSide * 0.11f, 14f, 28f);
+            float hintSize = Math.Clamp(titleSize * 0.78f, 11f, 20f);
+            float pad = MathF.Max(8f, w * 0.08f);
+            float textW = MathF.Max(10f, w - 2f * pad);
+            float titleH = titleSize * 1.45f;
+            float statusH = hintSize * 1.45f;
+            float bottom = s.Y + h - MathF.Max(8f, h * 0.06f);
+            float statusY = bottom - statusH;
+            float titleY = MathF.Max(s.Y + 2f, statusY - titleH);
+
+            // Icon sits centred in the free area above the title, clamped so it cannot spill
+            // outside the tile or cover the text on short tiles.
+            float iconSize = Math.Clamp(minSide * 0.18f, 28f, 72f);
+            float iconTop = s.Y + MathF.Max(6f, h * 0.06f);
+            float iconY = iconTop + MathF.Max(0f, (titleY - iconTop - iconSize) * 0.5f);
+            float iconX = s.X + (w - iconSize) * 0.5f;
+
+            ID2D1Bitmap? icon = string.IsNullOrWhiteSpace(s.ExePath) ? null : GetPathIcon(s.ExePath);
+            if (icon != null)
+            {
+                var irect = new Rect(iconX, iconY, iconSize, iconSize);
+                var isize = icon.Size;
+                ((ID2D1RenderTarget)_d2d).DrawBitmap(icon, irect, opacity, BitmapInterpolationMode.Linear,
+                    new Rect(0f, 0f, isize.Width, isize.Height));
+            }
+            else
+            {
+                var badge = new RoundedRectangle
+                {
+                    Rect = new Rect(iconX, iconY, iconSize, iconSize),
+                    RadiusX = iconSize * 0.24f, RadiusY = iconSize * 0.24f,
+                };
+                SetDyn(Theme.Rgb(42, 48, 62), 0.95f * opacity);
+                _d2d.FillRoundedRectangle(badge, _dyn);
+                string initial = StandInInitial(s);
+                _text.Opacity = opacity;
+                _d2d.DrawText(initial, WidgetFormat("badge", MathF.Max(12f, iconSize * 0.42f)),
+                    new Rect(iconX, iconY, iconSize, iconSize), _text, DrawTextOptions.Clip);
+            }
+
+            string title = StandInTitle(s);
+            _text.Opacity = opacity;
+            // "title" is left-aligned; "mediaTitle" is the centred single-line SemiBold variant.
+            _d2d.DrawText(title, WidgetFormat("mediaTitle", titleSize),
+                new Rect(s.X + pad, titleY, textW, titleH), _text, DrawTextOptions.Clip);
+            _textDim.Opacity = opacity;
+            _d2d.DrawText(s.Launching ? "Launching…" : "Suspended", WidgetFormat("hint", hintSize),
+                new Rect(s.X + pad, statusY, textW, statusH), _textDim, DrawTextOptions.Clip);
+            _text.Opacity = 1f;
+            _textDim.Opacity = 1f;
+        }
+    }
+
+    private static string StandInTitle(StandIn s)
+    {
+        if (!string.IsNullOrWhiteSpace(s.Title)) return s.Title;
+        if (!string.IsNullOrWhiteSpace(s.ExePath))
+        {
+            try
+            {
+                string name = Path.GetFileNameWithoutExtension(s.ExePath);
+                if (!string.IsNullOrWhiteSpace(name)) return name;
+            }
+            catch { }
+        }
+        return string.IsNullOrWhiteSpace(s.AppKey) ? "Suspended app" : s.AppKey;
+    }
+
+    private static string StandInInitial(StandIn s)
+    {
+        string source = StandInTitle(s).Trim();
+        return source.Length > 0 ? char.ToUpperInvariant(source[0]).ToString() : "?";
     }
 
     private void DrawWidgetsWorld(Camera cam, IReadOnlyList<Widget> widgets, int hoverWidgetIndex,

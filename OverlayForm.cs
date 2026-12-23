@@ -35,6 +35,8 @@ internal sealed partial class OverlayForm : Form
     private const int DragThreshold = 6;
 
     private bool _open;
+    private float _safeTopPx, _safeBottomPx;
+    private bool _zoomPreviewFullRes;
     private int _tutorialStep;
     private bool _tutorialSkipHover;
     private bool _tutorialReopenPending;
@@ -56,6 +58,15 @@ internal sealed partial class OverlayForm : Form
     private int _tileDrag = -1;
     private bool _tileDragMoved;
     private bool _tileDragClickable;
+    private int _tileResize = -1;
+    private ResizeEdge _tileResizeEdge = ResizeEdge.None;
+    private Vector2 _tileResizeStartPos;
+    private Vector2 _tileResizeStartSize;
+    private Vector2 _tileResizeStartWorld;
+    private Vector2 _tileResizeAppliedSize;
+    private Point _tileResizeDownMouse;
+    private bool _tileResizeMoved;
+    private long _dragStartTicks;
     private Dictionary<IntPtr, Vector2>? _dragBefore;
     private readonly LayoutHistory _layoutHistory = new();
     private float? _alignGuideX;
@@ -107,6 +118,31 @@ internal sealed partial class OverlayForm : Form
     private Point _widgetDownMouse;
     private string? _resizingWidgetId;
     private bool _widgetResizeDrag;
+
+    private readonly List<StandIn> _standIns = StandInStore.Load();
+    private readonly List<StandIn> _visibleStandIns = new();
+    private int _hoverStandIn = -1;
+    private int _standInDrag = -1;
+    private bool _standInDragged;
+    private Vector2 _standInDragOffset;
+    private Point _standInDownMouse;
+    private readonly List<PendingSuspend> _pendingSuspends = new();
+    private readonly List<LaunchingStandIn> _launchingStandIns = new();
+
+    private sealed class PendingSuspend
+    {
+        public IntPtr Hwnd;
+        public StandIn Data = null!;
+        public long StartTicks;
+    }
+
+    private sealed class LaunchingStandIn
+    {
+        public StandIn Data = null!;
+        public int Pid;
+        public long StartTicks;
+        public HashSet<IntPtr> Before = new();
+    }
 
     private readonly List<Workspace> _workspaces = WorkspaceStore.Load();
     private bool _connectMode;
@@ -471,6 +507,7 @@ internal sealed partial class OverlayForm : Form
             DrawStore.Save(_strokes);
             SaveWorkspaces();
             WidgetStore.Save(_widgets);
+            StandInStore.Save(_standIns);
         }
         catch (Exception ex) { Core.Log.Ex("exit: save state", ex); }
         try { _media.Dispose(); } catch { }
@@ -673,6 +710,7 @@ internal sealed partial class OverlayForm : Form
         foreach (var it in _items) if (!ReferenceEquals(it, exclude)) list.Add((it.WorldPos, it.WorldSize));
         foreach (var p in _visiblePins) if (!ReferenceEquals(p, exclude)) list.Add((p.Pos, p.SizeV));
         foreach (var w in _visibleWidgets) if (!ReferenceEquals(w, exclude)) list.Add((w.Pos, w.SizeV));
+        foreach (var s in _visibleStandIns) if (!ReferenceEquals(s, exclude)) list.Add((s.Pos, s.SizeV));
         return list;
     }
 
@@ -681,6 +719,7 @@ internal sealed partial class OverlayForm : Form
         var list = new List<(Vector2, Vector2)>();
         foreach (var p in _visiblePins) if (!ReferenceEquals(p, exclude)) list.Add((p.Pos, p.SizeV));
         foreach (var w in _visibleWidgets) if (!ReferenceEquals(w, exclude)) list.Add((w.Pos, w.SizeV));
+        foreach (var s in _visibleStandIns) if (!ReferenceEquals(s, exclude)) list.Add((s.Pos, s.SizeV));
         return list;
     }
 
@@ -1104,6 +1143,197 @@ internal sealed partial class OverlayForm : Form
         if (_resizing != null && !_visiblePins.Contains(_resizing)) _resizing = null;
     }
 
+    private void RefreshVisibleStandIns()
+    {
+        _visibleStandIns.Clear();
+        _hoverStandIn = -1;
+        string key = CurrentDesktopKey();
+        bool changed = false;
+        foreach (var s in _standIns)
+        {
+            if (string.IsNullOrEmpty(s.DesktopId)) { s.DesktopId = key; changed = true; }
+            if (s.DesktopId == key) _visibleStandIns.Add(s);
+        }
+        if (changed) StandInStore.Save(_standIns);
+    }
+
+    private int StandInHit(Point screen)
+    {
+        if (Drilled || _visibleStandIns.Count == 0) return -1;
+        Vector2 world = _camera.ScreenToWorld(new Vector2(screen.X, screen.Y));
+        for (int i = _visibleStandIns.Count - 1; i >= 0; i--)
+            if (_visibleStandIns[i].Contains(world)) return i;
+        return -1;
+    }
+
+    private void UpdateStandInHover(Point p)
+    {
+        _hoverStandIn = StandInHit(p);
+    }
+
+    private void ShowStandInMenu(Point p, StandIn s)
+    {
+        var menu = new ContextMenuStrip
+        {
+            BackColor = Color.FromArgb(28, 30, 36),
+            ForeColor = Color.White,
+            ShowImageMargin = false,
+            Font = new Font("Segoe UI", 9f),
+        };
+        var reopen = new ToolStripMenuItem(s.Launching ? "Launching…" : "Reopen", null, (_, _) => LaunchStandIn(s));
+        reopen.Enabled = !s.Launching && !string.IsNullOrWhiteSpace(s.ExePath);
+        menu.Items.Add(reopen);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Remove stand-in", null, (_, _) => RemoveStandIn(s));
+        menu.Show(this, p);
+    }
+
+    private void RemoveStandIn(StandIn s)
+    {
+        _standIns.Remove(s);
+        _visibleStandIns.Remove(s);
+        _launchingStandIns.RemoveAll(l => ReferenceEquals(l.Data, s));
+        if (_standInDrag >= 0) _standInDrag = -1;
+        StandInStore.Save(_standIns);
+        Invalidate();
+    }
+
+    private void SuspendTile(WindowItem it)
+    {
+        if (it.IsOtherDesktop || it.Hwnd == IntPtr.Zero) return;
+        string exe = NativeMethods.ProcessPath(it.Hwnd) ?? "";
+        if (string.IsNullOrWhiteSpace(exe))
+        {
+            ShowTutorialBalloon("LaptopedWM", "This window cannot be reopened automatically.");
+            return;
+        }
+        if (_pendingSuspends.Any(p => p.Hwnd == it.Hwnd)) return;
+
+        var data = new StandIn
+        {
+            AppKey = it.AppKey,
+            Title = it.Title,
+            ExePath = exe,
+            DesktopId = CurrentDesktopKey(),
+            X = it.WorldPos.X,
+            Y = it.WorldPos.Y,
+            W = MathF.Max(StandIn.MinWidth, it.WorldSize.X),
+            H = MathF.Max(StandIn.MinHeight, it.WorldSize.Y),
+        };
+        _pendingSuspends.Add(new PendingSuspend { Hwnd = it.Hwnd, Data = data, StartTicks = _clock.ElapsedTicks });
+        NativeMethods.PostMessage(it.Hwnd, NativeMethods.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    private void LaunchStandIn(StandIn s)
+    {
+        if (s.Launching) return;
+        if (string.IsNullOrWhiteSpace(s.ExePath) || !File.Exists(s.ExePath))
+        {
+            ShowTutorialBalloon("LaptopedWM", "Could not find the app to reopen.");
+            return;
+        }
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo(s.ExePath) { UseShellExecute = true };
+            string? dir = Path.GetDirectoryName(s.ExePath);
+            if (!string.IsNullOrEmpty(dir)) psi.WorkingDirectory = dir;
+            var proc = System.Diagnostics.Process.Start(psi);
+            s.Launching = true;
+            _launchingStandIns.Add(new LaunchingStandIn
+            {
+                Data = s,
+                Pid = proc?.Id ?? -1,
+                StartTicks = _clock.ElapsedTicks,
+                Before = new HashSet<IntPtr>(_lastScanHwnds),
+            });
+            Invalidate();
+        }
+        catch (Exception ex)
+        {
+            Core.Log.Ex("StandIn.Launch", ex);
+            s.Launching = false;
+            ShowTutorialBalloon("LaptopedWM", "Could not start the app.");
+        }
+    }
+
+    private void PollStandIns()
+    {
+        if (_pendingSuspends.Count > 0)
+        {
+            long now = _clock.ElapsedTicks;
+            for (int i = _pendingSuspends.Count - 1; i >= 0; i--)
+            {
+                PendingSuspend p = _pendingSuspends[i];
+                bool gone = !NativeMethods.IsWindow(p.Hwnd) || !NativeMethods.IsWindowVisible(p.Hwnd) ||
+                    !_lastScanHwnds.Contains(p.Hwnd);
+                double elapsedMs = (now - p.StartTicks) * 1000.0 / Stopwatch.Frequency;
+                if (gone)
+                {
+                    _pendingSuspends.RemoveAt(i);
+                    _standIns.Add(p.Data);
+                    StandInStore.Save(_standIns);
+                    RefreshVisibleStandIns();
+                    Invalidate();
+                }
+                else if (elapsedMs > 12000)
+                {
+                    _pendingSuspends.RemoveAt(i);
+                    ShowTutorialBalloon("LaptopedWM", "The window did not close.");
+                }
+            }
+        }
+
+        if (_launchingStandIns.Count > 0)
+        {
+            long now = _clock.ElapsedTicks;
+            for (int i = _launchingStandIns.Count - 1; i >= 0; i--)
+            {
+                LaunchingStandIn l = _launchingStandIns[i];
+                WindowItem? match = null;
+                if (l.Pid > 0)
+                    match = _items.FirstOrDefault(it => !it.IsOtherDesktop &&
+                        WindowScanner.ProcessIdOf(it.Hwnd) == l.Pid);
+                if (match == null)
+                    match = _items.FirstOrDefault(it => !it.IsOtherDesktop &&
+                        it.AppKey == l.Data.AppKey && !l.Before.Contains(it.Hwnd));
+                if (match != null)
+                {
+                    _launchingStandIns.RemoveAt(i);
+                    ApplyStandInToWindow(l.Data, match);
+                    continue;
+                }
+                double elapsedMs = (now - l.StartTicks) * 1000.0 / Stopwatch.Frequency;
+                if (elapsedMs > 20000)
+                {
+                    _launchingStandIns.RemoveAt(i);
+                    l.Data.Launching = false;
+                    ShowTutorialBalloon("LaptopedWM", "The app did not open.");
+                    Invalidate();
+                }
+            }
+        }
+    }
+
+    private void ApplyStandInToWindow(StandIn s, WindowItem it)
+    {
+        _standIns.Remove(s);
+        _visibleStandIns.Remove(s);
+        StandInStore.Save(_standIns);
+
+        Vector2 pos = s.Pos;
+        var (aw, ah) = WindowResizer.ResizeWindow(it.Hwnd,
+            (int)MathF.Round(s.W), (int)MathF.Round(s.H));
+        Vector2 size = aw > 0 && ah > 0 ? new Vector2(aw, ah) : s.SizeV;
+        it.WorldPos = pos;
+        it.WorldSize = size;
+        it.Sliding = false;
+        Remember(it);
+        _captures?.RefreshWindow(it.Hwnd);
+        _captures?.Update();
+        RefreshVisibleStandIns();
+        Invalidate();
+    }
+
     private void AddWidget(WidgetKind kind, Point screen)
     {
         (float ww, float hh) = WidgetLayout.DefaultSize(kind);
@@ -1297,6 +1527,59 @@ internal sealed partial class OverlayForm : Form
         _tutorialSkipHover = overSkip;
         if (overSkip) Cursor = Cursors.Hand;
         else if (overPanel) Cursor = Cursors.Default;
+    }
+
+    private static Cursor CursorForEdge(ResizeEdge edge)
+    {
+        bool left = edge.HasFlag(ResizeEdge.Left), right = edge.HasFlag(ResizeEdge.Right);
+        bool top = edge.HasFlag(ResizeEdge.Top), bottom = edge.HasFlag(ResizeEdge.Bottom);
+        if ((left && top) || (right && bottom)) return Cursors.SizeNWSE;
+        if ((right && top) || (left && bottom)) return Cursors.SizeNESW;
+        if (left || right) return Cursors.SizeWE;
+        if (top || bottom) return Cursors.SizeNS;
+        return Cursors.Default;
+    }
+
+    private ResizeEdge ResizeEdgeAt(WindowItem it, Point p)
+    {
+        if (Drilled || it.IsOtherDesktop) return ResizeEdge.None;
+        var s = TileScreenRect(it);
+        if (s.Width < 60f || s.Height < 40f) return ResizeEdge.None;
+        var cr = Render.Renderer.CloseButtonRect(s.X, s.Y, s.Width, s.Height);
+        return WindowResizer.HitTest(s, p, 9f, cr);
+    }
+
+    private void UpdateCanvasCursor(Point p)
+    {
+        if (_committing || _draw.Active || _connectMode) return;
+        if (_tileResize >= 0)
+        {
+            Cursor = CursorForEdge(_tileResizeEdge);
+            return;
+        }
+        if (_widgetResizeDrag || _widgetDrag >= 0 || _pinDrag >= 0 || _pinResizeDrag ||
+            _wsLabelDrag != null || _standInDrag >= 0)
+            return;
+        if (WidgetHit(p) >= 0) return; // UpdateWidgetCursor already set the widget cursor
+        if (_tutorialStep < TutorialStore.Done && !_showCheatsheet && !Drilled && _renderer != null &&
+            (_renderer.TutorialPanelRect.Contains(p) || _renderer.TutorialSkipRect.Contains(p)))
+            return;
+
+        if (StandInHit(p) >= 0)
+        {
+            Cursor = Cursors.Hand;
+            return;
+        }
+        if (!Drilled)
+        {
+            for (int i = _items.Count - 1; i >= 0; i--)
+            {
+                ResizeEdge edge = ResizeEdgeAt(_items[i], p);
+                if (edge == ResizeEdge.None) continue;
+                Cursor = CursorForEdge(edge);
+                return;
+            }
+        }
     }
 
     private void UpdateWidgetCursor(Point p)
@@ -1653,14 +1936,47 @@ internal sealed partial class OverlayForm : Form
 
     private void ApplyPreviewScale()
     {
+        // Zooming in past 100% switches live captures back to full resolution so the preview
+        // stays as sharp as the source window instead of stretching a downscaled texture.
+        bool zoomedIn = _camera.TargetZoom > 1.05f;
+        _zoomPreviewFullRes = zoomedIn;
         if (_captures == null) return;
         int apps = _allWindows.Select(it => it.AppKey).Distinct(StringComparer.Ordinal).Count();
         int threshold = Math.Clamp(AppTheme.PreviewDownscaleThreshold, 2, 30);
-        bool downscale = AppTheme.DownscalePreviews && apps > threshold;
+        bool downscale = AppTheme.DownscalePreviews && apps > threshold && !zoomedIn;
         float scale = downscale
             ? Math.Clamp(AppTheme.PreviewDownscalePercent, 25, 100) / 100f
             : 1f;
         _captures.SetPreviewScale(scale);
+    }
+
+    private void SyncZoomPreviewScale()
+    {
+        bool want = _camera.TargetZoom > 1.05f;
+        if (want != _zoomPreviewFullRes) ApplyPreviewScale();
+    }
+
+    private void StepEdgePan(float dt)
+    {
+        if (!AppTheme.EdgePan || _tileDrag < 0 || !_tileDragMoved || _tileResize >= 0 ||
+            _committing || _draw.Active || _tileDrag >= _items.Count)
+            return;
+        var viewport = new Vector2(ClientSize.Width, ClientSize.Height);
+        Vector2 vel = EdgePanMath.ScreenVelocity(new Vector2(_lastMouse.X, _lastMouse.Y), viewport,
+            EdgePanMath.DefaultZone, EdgePanMath.DefaultMaxSpeed, _safeTopPx, _safeBottomPx);
+        if (vel.LengthSquared() < 1f || dt <= 0f) return;
+        Vector2 screenDelta = vel * dt;
+        _camera.PanImmediate(screenDelta);
+        // Carry the dragged tile(s) by the same world delta so the tile stays under the pointer
+        // while the rest of the canvas scrolls past.
+        Vector2 worldDelta = -screenDelta / MathF.Max(_camera.Zoom, 1e-4f);
+        if (_dragCluster != null)
+            foreach (var m in _dragCluster) { m.WorldPos += worldDelta; Remember(m); }
+        else
+        {
+            _items[_tileDrag].WorldPos += worldDelta;
+            Remember(_items[_tileDrag]);
+        }
     }
 
     private void ShowCanvas()
@@ -1674,6 +1990,11 @@ internal sealed partial class OverlayForm : Form
         _commitTargetHwnd = IntPtr.Zero;
         _bookmarkTargetHwnd = IntPtr.Zero;
         _tileDrag = -1;
+        _tileResize = -1;
+        _tileResizeEdge = ResizeEdge.None;
+        _tileResizeMoved = false;
+        _standInDrag = -1;
+        _standInDragged = false;
         _widgetDrag = -1;
         _widgetDragged = false;
         _widgetResizeDrag = false;
@@ -1688,6 +2009,7 @@ internal sealed partial class OverlayForm : Form
         _hoverBookmarkSlot = -1;
         RefreshBookmarkCards();
         RefreshVisiblePins();
+        RefreshVisibleStandIns();
         RefreshVisibleWidgets();
 
         _camera.Viewport = new Vector2(ClientSize.Width, ClientSize.Height);
@@ -1988,9 +2310,11 @@ internal sealed partial class OverlayForm : Form
     {
         if (_renderer == null) return;
         var screen = Screen.PrimaryScreen;
-        if (screen == null) { _renderer.SetSafeArea(0, 0); return; }
+        if (screen == null) { _renderer.SetSafeArea(0, 0); _safeTopPx = _safeBottomPx = 0; return; }
         float top = Math.Max(0, screen.WorkingArea.Top - Bounds.Top);
         float bottom = Math.Max(0, Bounds.Bottom - screen.WorkingArea.Bottom);
+        _safeTopPx = top;
+        _safeBottomPx = bottom;
         _renderer.SetSafeArea(top, bottom);
     }
 
@@ -2119,6 +2443,7 @@ internal sealed partial class OverlayForm : Form
     private void HideOverlay()
     {
         StopSwipeSwitching();
+        CancelPanMomentum();
         SetTouchpadActive(false);
         if (_settings != null && !_settings.IsDisposed) { _settings.Close(); _settings = null; }
         _open = false;
@@ -2147,6 +2472,14 @@ internal sealed partial class OverlayForm : Form
         _drawPanning = false;
         _connectMode = false;
         _connectFromIdx = -1;
+        _tileResize = -1;
+        _tileResizeEdge = ResizeEdge.None;
+        _tileResizeMoved = false;
+        _standInDrag = -1;
+        _standInDragged = false;
+        _hoverStandIn = -1;
+        _visibleStandIns.Clear();
+        _pendingSuspends.Clear();
         _widgetDrag = -1;
         _widgetDragged = false;
         _widgetResizeDrag = false;
@@ -2183,6 +2516,7 @@ internal sealed partial class OverlayForm : Form
         PinStore.Save(_pins);
         DrawStore.Save(_strokes);
         SaveWorkspaces();
+        StandInStore.Save(_standIns);
     }
 
     private void PostToUi(Action action)
@@ -2527,6 +2861,21 @@ internal sealed partial class OverlayForm : Form
         }
     }
 
+    private bool TryAdaptivePan(Vector2 contentDelta, double durationMs)
+    {
+        if (!AppTheme.AdaptivePan) return false;
+        NavKey? dir = AdaptivePanMath.Classify(contentDelta, durationMs, AppTheme.AdaptivePanMs);
+        if (dir == null) return false;
+        return TryMoveSelection(dir.Value);
+    }
+
+    private bool TryMoveSelection(NavKey dir)
+    {
+        int before = _selected;
+        MoveSelection(dir);
+        return _selected != before;
+    }
+
     private void NudgeWindow(NavKey dir)
     {
         if (Drilled) return;
@@ -2700,8 +3049,7 @@ internal sealed partial class OverlayForm : Form
         if (_items.Count == 0) return;
         if (_selected < 0) { _selected = 0; _camera.CenterOn(_items[0].WorldCenter); return; }
 
-        Vector2 from = _items[_selected].WorldCenter;
-        int best = -1;
+        Vector2 from = _items[_selected].WorldCenter;        int best = -1;
         float bestScore = float.MaxValue;
 
         for (int i = 0; i < _items.Count; i++)
@@ -2824,6 +3172,12 @@ internal sealed partial class OverlayForm : Form
         menu.Items.Add("Switch to", null, (_, _) => BeginCommit(hit));
         menu.Items.Add("Minimize", null, (_, _) => NativeMethods.ShowWindow(it.Hwnd, NativeMethods.SW_MINIMIZE));
         if (!it.IsOtherDesktop)
+        {
+            var suspend = new ToolStripMenuItem("Suspend", null, (_, _) => SuspendTile(it));
+            suspend.Enabled = !string.IsNullOrWhiteSpace(NativeMethods.ProcessPath(it.Hwnd));
+            menu.Items.Add(suspend);
+        }
+        if (!it.IsOtherDesktop)
             menu.Items.Add("Snap to grid", null, (_, _) => SnapTileToGrid(it));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(it.StackCount > 1 ? "Close newest" : "Close", null, (_, _) => CloseTile(it));
@@ -2863,6 +3217,7 @@ internal sealed partial class OverlayForm : Form
             _rescanT = 0f;
             try { RescanIfChanged(); } catch (Exception ex) { Core.Log.Ex("Rescan", ex); }
         }
+        try { PollStandIns(); } catch (Exception ex) { Core.Log.Ex("StandIns", ex); }
 
         try
         {
@@ -2896,6 +3251,8 @@ internal sealed partial class OverlayForm : Form
             }
             _camera.Step(dt);
             StepTouchpad(dt);
+            StepEdgePan(dt);
+            SyncZoomPreviewScale();
             StepTileSlides(dt);
             float commitFade = _committing ? Math.Clamp(_commitElapsed / CommitDuration, 0f, 1f) : 0f;
             float openFade = 1f;
@@ -2924,6 +3281,8 @@ internal sealed partial class OverlayForm : Form
             _renderer.ShowTutorial = _tutorialStep < TutorialStore.Done && !_showCheatsheet && !drilled;
             _renderer.TutorialStep = _tutorialStep;
             _renderer.TutorialSkipHover = _tutorialSkipHover;
+            _renderer.StandIns = drilled ? null : _visibleStandIns;
+            _renderer.HoverStandIn = drilled ? -1 : _hoverStandIn;
             _renderer.Render(_camera, _items, _selected, _bitmapProvider!, commitFade, openFade,
                 _captures?.WallpaperBitmap, _hoverIndex, _hoverClose, dt,
                 drilled ? null : _visiblePins, _hoverPin, _hoverPinClose, _editingPin?.Id, _resizing?.Id, _draw,
@@ -3009,6 +3368,8 @@ internal sealed partial class OverlayForm : Form
             if (widgetHit >= 0) { ShowWidgetMenu(e.Location, _visibleWidgets[widgetHit]); return; }
             var wsl = WorkspaceLabelHit(e.Location);
             if (wsl != null) { ShowWorkspaceMenu(e.Location, wsl); return; }
+            int standHit = StandInHit(e.Location);
+            if (standHit >= 0) { ShowStandInMenu(e.Location, _visibleStandIns[standHit]); return; }
             if (HitTest(e.Location) >= 0) { ShowTileMenu(e.Location); return; }
             ShowCanvasMenu(e.Location);
             return;
@@ -3047,15 +3408,28 @@ internal sealed partial class OverlayForm : Form
 
             if (_editingPin != null) { _editingPin = null; PinStore.Save(_pins); }
             _resizing = null;
+
+            int shHit = StandInHit(e.Location);
+            if (shHit >= 0 && !Drilled)
+            {
+                StandIn stand = _visibleStandIns[shHit];
+                _standInDrag = shHit;
+                _standInDragged = false;
+                _standInDownMouse = e.Location;
+                _lastMouse = e.Location;
+                _standInDragOffset = _camera.ScreenToWorld(new Vector2(e.X, e.Y)) - stand.Pos;
+                return;
+            }
         }
 
         bool alt = (ModifierKeys & Keys.Alt) != 0;
         bool shift = (ModifierKeys & Keys.Shift) != 0;
 
-        // Plain left-drag on a tile moves the tile (click without moving still switches to it).
+        // Plain left-drag on a tile edge resizes the real window; dragging the body moves the tile.
         // Empty-canvas left-drag continues to pan the camera below.
         if (e.Button == MouseButtons.Left && !alt)
         {
+            if (TryBeginTileResize(e.Location)) return;
             int hit = HitTest(e.Location);
             if (hit >= 0 && !Drilled && !_items[hit].IsOtherDesktop)
             {
@@ -3089,6 +3463,7 @@ internal sealed partial class OverlayForm : Form
         _lastMouse = e.Location;
         _dragVel = Vector2.Zero;
         _lastMoveTicks = _clock.ElapsedTicks;
+        _dragStartTicks = _lastMoveTicks;
     }
 
     private Vector2 SnapWithAlignmentGuides(WindowItem moved, Vector2 desired)
@@ -3178,6 +3553,53 @@ internal sealed partial class OverlayForm : Form
             foreach (var m in _dragCluster) m.Sliding = false;
     }
 
+    private bool TryBeginTileResize(Point at)
+    {
+        if (Drilled) return false;
+        for (int i = _items.Count - 1; i >= 0; i--)
+        {
+            WindowItem it = _items[i];
+            ResizeEdge edge = ResizeEdgeAt(it, at);
+            if (edge == ResizeEdge.None) continue;
+            BeginTileResize(i, edge, at);
+            return true;
+        }
+        return false;
+    }
+
+    private void BeginTileResize(int hit, ResizeEdge edge, Point at)
+    {
+        _tileResize = hit;
+        _tileResizeEdge = edge;
+        _tileResizeMoved = false;
+        _tileResizeDownMouse = at;
+        _lastMouse = at;
+        _tileResizeStartPos = _items[hit].WorldPos;
+        _tileResizeStartSize = _items[hit].WorldSize;
+        _tileResizeStartWorld = _camera.ScreenToWorld(new Vector2(at.X, at.Y));
+        _tileResizeAppliedSize = _tileResizeStartSize;
+        _items[hit].Sliding = false;
+        _selected = hit;
+    }
+
+    private void FinishTileResize()
+    {
+        int idx = _tileResize;
+        bool moved = _tileResizeMoved;
+        _tileResize = -1;
+        _tileResizeEdge = ResizeEdge.None;
+        _tileResizeMoved = false;
+        if (idx < 0 || idx >= _items.Count || !moved) return;
+        WindowItem it = _items[idx];
+        var (aw, ah) = WindowResizer.ResizeWindow(it.Hwnd,
+            (int)MathF.Round(it.WorldSize.X), (int)MathF.Round(it.WorldSize.Y));
+        if (aw > 0 && ah > 0) it.WorldSize = new Vector2(aw, ah);
+        Remember(it);
+        _captures?.RefreshWindow(it.Hwnd);
+        _captures?.Update();
+        Invalidate();
+    }
+
     protected override void OnMouseMove(MouseEventArgs e)
     {
         if (_committing) return;
@@ -3185,8 +3607,10 @@ internal sealed partial class OverlayForm : Form
         UpdateButtonHover(e.Location);
         UpdateBookmarkHover(e.Location);
         UpdateWidgetHover(e.Location);
+        UpdateStandInHover(e.Location);
         UpdateWidgetCursor(e.Location);
         UpdateTutorialHover(e.Location);
+        UpdateCanvasCursor(e.Location);
         if (_draw.Active) { HandleDrawMove(e); return; }
 
         if (_connectMode) { _lastMouse = e.Location; Invalidate(); return; }
@@ -3255,6 +3679,52 @@ internal sealed partial class OverlayForm : Form
                 Vector2 w = _camera.ScreenToWorld(new Vector2(e.X, e.Y)) - _pinDragOffset;
                 _visiblePins[_pinDrag].X = w.X;
                 _visiblePins[_pinDrag].Y = w.Y;
+            }
+            _lastMouse = e.Location;
+            return;
+        }
+
+        if (_standInDrag >= 0)
+        {
+            if (Math.Abs(e.X - _standInDownMouse.X) + Math.Abs(e.Y - _standInDownMouse.Y) > DragThreshold)
+                _standInDragged = true;
+            if (_standInDragged && _standInDrag < _visibleStandIns.Count)
+            {
+                Vector2 w = _camera.ScreenToWorld(new Vector2(e.X, e.Y)) - _standInDragOffset;
+                StandIn s = _visibleStandIns[_standInDrag];
+                s.X = w.X;
+                s.Y = w.Y;
+            }
+            _lastMouse = e.Location;
+            return;
+        }
+
+        if (_tileResize >= 0 && _tileResize < _items.Count)
+        {
+            if (Math.Abs(e.X - _tileResizeDownMouse.X) + Math.Abs(e.Y - _tileResizeDownMouse.Y) > 2)
+                _tileResizeMoved = true;
+            if (_tileResizeMoved)
+            {
+                Vector2 world = _camera.ScreenToWorld(new Vector2(e.X, e.Y));
+                var (pos, size) = WindowResizer.ApplyResize(_tileResizeStartPos, _tileResizeStartSize,
+                    _tileResizeEdge, world - _tileResizeStartWorld);
+                WindowItem it = _items[_tileResize];
+                it.WorldPos = pos;
+                it.WorldSize = size;
+                int tw = (int)MathF.Round(size.X), th = (int)MathF.Round(size.Y);
+                if (Math.Abs(tw - (int)MathF.Round(_tileResizeAppliedSize.X)) >= 1 ||
+                    Math.Abs(th - (int)MathF.Round(_tileResizeAppliedSize.Y)) >= 1)
+                {
+                    var (aw, ah) = WindowResizer.ResizeWindow(it.Hwnd, tw, th);
+                    if (aw > 0 && ah > 0) size = new Vector2(aw, ah);
+                    it.WorldSize = size;
+                    _tileResizeAppliedSize = size;
+                    if (_tileResizeEdge.HasFlag(ResizeEdge.Left))
+                        it.WorldPos = new Vector2(_tileResizeStartPos.X + (_tileResizeStartSize.X - size.X), it.WorldPos.Y);
+                    if (_tileResizeEdge.HasFlag(ResizeEdge.Top))
+                        it.WorldPos = new Vector2(it.WorldPos.X, _tileResizeStartPos.Y + (_tileResizeStartSize.Y - size.Y));
+                }
+                Invalidate();
             }
             _lastMouse = e.Location;
             return;
@@ -3396,6 +3866,34 @@ internal sealed partial class OverlayForm : Form
             return;
         }
 
+        if (_standInDrag >= 0)
+        {
+            int idx = _standInDrag;
+            bool dragged = _standInDragged;
+            _standInDrag = -1;
+            _standInDragged = false;
+            if (idx >= 0 && idx < _visibleStandIns.Count)
+            {
+                StandIn s = _visibleStandIns[idx];
+                if (dragged)
+                {
+                    Vector2 np = Collision.Resolve(s.Pos, s.SizeV, Obstacles(s), 12f);
+                    s.X = np.X;
+                    s.Y = np.Y;
+                    StandInStore.Save(_standIns);
+                    Invalidate();
+                }
+                else LaunchStandIn(s);
+            }
+            return;
+        }
+
+        if (_tileResize >= 0)
+        {
+            FinishTileResize();
+            return;
+        }
+
         if (_renderer != null && _renderer.SettingsHitRect.Contains(e.Location) && _tileDrag < 0 && !_dragged)
             return;
 
@@ -3530,6 +4028,13 @@ internal sealed partial class OverlayForm : Form
         if (wasDrag)
         {
             CompleteTutorialStep(TutorialStep.PanCanvas);
+            Vector2 contentDelta = new Vector2(e.X - _downMouse.X, e.Y - _downMouse.Y);
+            double durationMs = (_clock.ElapsedTicks - _dragStartTicks) * 1000.0 / Stopwatch.Frequency;
+            if (TryAdaptivePan(contentDelta, durationMs))
+            {
+                _dragVel = Vector2.Zero;
+                return;
+            }
             if (_dragVel.LengthSquared() > 400f) _camera.Flick(_dragVel);
             return;
         }
@@ -3581,6 +4086,7 @@ internal sealed partial class OverlayForm : Form
             PinStore.Save(_pins);
             DrawStore.Save(_strokes);
             WidgetStore.Save(_widgets);
+            StandInStore.Save(_standIns);
             Application.Idle -= OnIdle;
             Application.ApplicationExit -= OnApplicationExit;
             DisposeTouchpad();

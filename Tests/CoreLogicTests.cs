@@ -595,7 +595,7 @@ public class CoreLogicTests
     [Fact]
     public void Theme_CloneDeepCopiesShortcutsAndIndependentFields()
     {
-        var original = new Theme { Accent = 0x112233, ShowDots = false };
+        var original = new Theme { Accent = 0x112233, ShowDots = false, EdgePan = false, AdaptivePan = false, AdaptivePanMs = 420 };
         original.SetShortcut("overview", 8, 0x41);
 
         Theme clone = original.Clone();
@@ -604,6 +604,9 @@ public class CoreLogicTests
         Assert.NotSame(original.Shortcuts["overview"], clone.Shortcuts["overview"]);
         Assert.Equal(0x112233, clone.Accent);
         Assert.False(clone.ShowDots);
+        Assert.False(clone.EdgePan);
+        Assert.False(clone.AdaptivePan);
+        Assert.Equal(420, clone.AdaptivePanMs);
         Assert.Equal(0x41, clone.GetShortcut("overview").Key);
         Assert.Equal(8, clone.GetShortcut("overview").Mods);
 

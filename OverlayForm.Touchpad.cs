@@ -74,6 +74,10 @@ internal sealed partial class OverlayForm
     private float _panIdle;
     private bool _panMomentumArmed;
     private bool _panMomentumFired;
+    private long _panBurstStartTicks;
+    private long _panBurstLastTicks;
+    private bool _panBurstActive;
+    private Vector2 _panBurstTotal;
 
     // Home toggle (driftwm-style): view to return to when leaving home.
     private bool _homeActive;
@@ -270,6 +274,14 @@ internal sealed partial class OverlayForm
 
         long now = Stopwatch.GetTimestamp();
         double dt = _lastPanTicks == 0 ? double.MaxValue : (now - _lastPanTicks) / (double)Stopwatch.Frequency;
+        if (!_panBurstActive || dt > PanBurstGap)
+        {
+            _panBurstStartTicks = now;
+            _panBurstTotal = Vector2.Zero;
+        }
+        _panBurstLastTicks = now;
+        _panBurstTotal += screenDelta;
+        _panBurstActive = true;
         _lastPanTicks = now;
 
         if (dt > 0.001 && dt < PanBurstGap)
@@ -296,6 +308,9 @@ internal sealed partial class OverlayForm
         _panIdle = 0f;
         _panMomentumArmed = false;
         _panMomentumFired = false;
+        _panBurstActive = false;
+        _panBurstTotal = Vector2.Zero;
+        _panBurstStartTicks = 0;
     }
 
     /// <summary>Called from Frame() right after _camera.Step(dt).</summary>
@@ -305,6 +320,20 @@ internal sealed partial class OverlayForm
 
         _panIdle += dt;
         if (_panIdle < PanMomentumDelay) return;
+
+        if (_panBurstActive)
+        {
+            _panBurstActive = false;
+            double burstMs = (_panBurstLastTicks - _panBurstStartTicks) * 1000.0 / Stopwatch.Frequency;
+            NavKey? dir = AdaptivePanMath.Classify(_panBurstTotal, burstMs, AppTheme.AdaptivePanMs);
+            if (AppTheme.AdaptivePan && dir is NavKey key && TryMoveSelection(key))
+            {
+                _panMomentumArmed = false;
+                _panVel = Vector2.Zero;
+                TouchpadDebug.Write($"adaptive pan jump dir={key} ms={burstMs:0}");
+                return;
+            }
+        }
 
         if (!_panMomentumFired)
         {

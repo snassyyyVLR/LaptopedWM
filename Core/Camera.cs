@@ -64,6 +64,18 @@ internal sealed class Camera
         _panVel = Vector2.Zero;
     }
 
+    /// <summary>
+    /// Pans immediately without the target smoothing lag. Used while edge-panning a dragged tile:
+    /// the tile and camera move by the same world delta so the tile stays under the pointer.
+    /// </summary>
+    public void PanImmediate(Vector2 screenDelta)
+    {
+        CancelTween();
+        Center -= screenDelta / MathF.Max(Zoom, 1e-4f);
+        _targetCenter = Center;
+        _panVel = Vector2.Zero;
+    }
+
     public void Flick(Vector2 screenVelocity)
     {
         CancelTween();

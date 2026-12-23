@@ -53,6 +53,9 @@ internal sealed class Theme
     public int TrackpadZoomSpeed { get; set; } = 100;
     public bool TrackpadMomentum { get; set; } = true;
     public bool WheelZooms { get; set; } = false;
+    public bool EdgePan { get; set; } = true;
+    public bool AdaptivePan { get; set; } = true;
+    public int AdaptivePanMs { get; set; } = 260;
     public bool TakeOverSystemTouchpadGestures { get; set; } = true;
     public bool GestureThreeFingerSwipes { get; set; } = true;
     public bool GestureFourFingerSwipes { get; set; } = true;
@@ -174,6 +177,9 @@ internal sealed class Theme
         TrackpadZoomSpeed = TrackpadZoomSpeed,
         TrackpadMomentum = TrackpadMomentum,
         WheelZooms = WheelZooms,
+        EdgePan = EdgePan,
+        AdaptivePan = AdaptivePan,
+        AdaptivePanMs = AdaptivePanMs,
         TakeOverSystemTouchpadGestures = TakeOverSystemTouchpadGestures,
         GestureThreeFingerSwipes = GestureThreeFingerSwipes,
         GestureFourFingerSwipes = GestureFourFingerSwipes,

@@ -235,6 +235,9 @@ internal sealed class SettingsForm : Form, IMessageFilter
         Toggle("Take over Windows 3-finger swipes", () => _theme.TakeOverSystemTouchpadGestures, v => _theme.TakeOverSystemTouchpadGestures = v, ref y);
         Toggle("Momentum after swipe / scroll", () => _theme.TrackpadMomentum, v => _theme.TrackpadMomentum = v, ref y);
         Toggle("Wheel zooms (not pan)", () => _theme.WheelZooms, v => _theme.WheelZooms = v, ref y);
+        Toggle("Edge panning while dragging", () => _theme.EdgePan, v => _theme.EdgePan = v, ref y);
+        Toggle("Adaptive pan", () => _theme.AdaptivePan, v => _theme.AdaptivePan = v, ref y);
+        Slider("Adaptive pan threshold (ms)", 100, 600, () => _theme.AdaptivePanMs, v => _theme.AdaptivePanMs = v, ref y);
         Slider("Trackpad pan speed", 50, 200, () => _theme.TrackpadPanSpeed, v => _theme.TrackpadPanSpeed = v, ref y);
         Slider("Trackpad zoom speed", 50, 200, () => _theme.TrackpadZoomSpeed, v => _theme.TrackpadZoomSpeed = v, ref y);
         Toggle("3-finger swipe: overview", () => _theme.GestureThreeFingerSwipes, v => _theme.GestureThreeFingerSwipes = v, ref y);
@@ -457,6 +460,9 @@ internal sealed class SettingsForm : Form, IMessageFilter
         _theme.TrackpadZoomSpeed = d.TrackpadZoomSpeed;
         _theme.TrackpadMomentum = d.TrackpadMomentum;
         _theme.WheelZooms = d.WheelZooms;
+        _theme.EdgePan = d.EdgePan;
+        _theme.AdaptivePan = d.AdaptivePan;
+        _theme.AdaptivePanMs = d.AdaptivePanMs;
         _theme.TakeOverSystemTouchpadGestures = d.TakeOverSystemTouchpadGestures;
         _theme.GestureThreeFingerSwipes = d.GestureThreeFingerSwipes;
         _theme.GestureFourFingerSwipes = d.GestureFourFingerSwipes;

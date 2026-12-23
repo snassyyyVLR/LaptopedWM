@@ -12,6 +12,16 @@ previews, then switch, stack, arrange, annotate, and snap them however you want.
 - **Infinite canvas.** Drag any tile to rearrange it manually (releasing snaps it to the nearest
   non-overlapping spot); drag empty canvas, two-finger scroll, pinch, and flick through live
   previews of every window.
+- **Resize real windows.** Drag a tile's edge or corner to resize the actual window and its tile
+  live (resize-arrow cursors, minimum-size clamp); dragging the tile body still moves the tile.
+- **Edge panning.** Hold a dragged tile at the screen edge and the canvas scrolls with it.
+- **Adaptive pan.** A short drag or two-finger scroll jumps to the nearest window in that
+  direction; a longer gesture pans the canvas.
+- **Zoom past 100%.** Zoom up to 800% for detail work; live previews switch to full capture
+  resolution while zoomed in.
+- **Suspend / stand-ins.** Right-click a tile and choose **Suspend** to close the app and leave a
+  stand-in at the same canvas spot; click the stand-in to reopen the app there, or right-click to
+  remove it. Stand-ins are saved per virtual desktop.
 - **Real MRU ordering.** Alt+Tab cycles through open windows in real most-recently-used order.
 - **Seamless switching.** The chosen preview fades away smoothly into the real window.
 - **App stacks and drill-down.** Windows of the same app form a tile; click the tile to unfold its windows.
@@ -144,7 +154,8 @@ The legacy alternate keys (`Home`, `M`, `Z`, numpad `+`/`-`/`0`/digits) keep wor
 the primary binding is still at its default.
 
 **Mouse:** drag a tile to move it; on release it settles into the nearest free spot so tiles do
-not overlap. Drop it squarely onto another tile to swap their positions. Hold `Ctrl` while
+not overlap. Drag a tile's edge or corner to resize the real window; Ctrl+drag snaps to the grid.
+Drop a tile squarely onto another tile to swap their positions. Hold `Ctrl` while
 dragging to snap to the 40-unit grid and to show/use alignment guides against other tiles' edges
 and centers. Hold `Shift` while dragging to move a connected cluster together (`Alt+drag` and
 `middle-drag` still work too). Right-click a tile for **Snap to grid**, or right-click empty
@@ -180,6 +191,8 @@ redoes it. Click a tile to switch to it. Drag empty canvas to pan.
   panel and restores your Windows settings on exit)
 - Momentum after swipe / scroll
 - Mouse wheel zooms (instead of panning)
+- Edge panning while dragging
+- Adaptive pan, with response threshold in milliseconds (100–600, default 260)
 - Trackpad pan speed (50–200%)
 - Trackpad zoom speed (50–200%)
 - Per-gesture toggles: 3-finger swipe switcher/overview, 4-finger swipe focus/overview, 4-finger
