@@ -44,10 +44,13 @@ internal sealed class SettingsForm : Form, IMessageFilter
         ForeColor = ModernUI.Text;
         Font = new Font("Segoe UI", 9f);
 
-        var scr = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1280, 800);
-        Size = new Size(PanelW, scr.Height);
-        _targetLeft = scr.Right - PanelW;
-        Location = new Point(scr.Right, scr.Top);
+        Screen? scr = null;
+        try { scr = Screen.FromPoint(Cursor.Position) ?? Screen.PrimaryScreen; } catch { }
+        Rectangle wa = scr?.WorkingArea ?? new Rectangle(0, 0, 1280, 800);
+        var slide = MonitorGeometry.PanelSlide(wa, PanelW);
+        Size = new Size(PanelW, wa.Height);
+        _targetLeft = slide.TargetLeft;
+        Location = new Point(slide.StartLeft, wa.Top);
 
         _slide.Tick += (_, _) => SlideStep();
         Build();
@@ -468,7 +471,8 @@ internal sealed class SettingsForm : Form, IMessageFilter
         _theme.EdgePan = d.EdgePan;
         _theme.AdaptivePan = d.AdaptivePan;
         _theme.AdaptivePanMs = d.AdaptivePanMs;
-        _theme.TakeOverSystemTouchpadGestures = d.TakeOverSystemTouchpadGestures;
+        _theme.TakeOverSystemTouchpadGestures = d.TakeOverSystemTouchpadGestures &&
+            _theme.HasTouchpadTakeoverConsent;
         _theme.GestureThreeFingerSwipes = d.GestureThreeFingerSwipes;
         _theme.GestureFourFingerSwipes = d.GestureFourFingerSwipes;
         _theme.GestureFourFingerPinch = d.GestureFourFingerPinch;

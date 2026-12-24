@@ -12,9 +12,10 @@ internal static class ThemeStore
     {
         try
         {
-            if (File.Exists(FilePath))
+            string? json = AtomicFile.ReadAllTextOrBackup(FilePath);
+            if (json != null)
             {
-                var theme = JsonSerializer.Deserialize<Theme>(File.ReadAllText(FilePath)) ?? new Theme();
+                var theme = JsonSerializer.Deserialize<Theme>(json) ?? new Theme();
                 theme.EnsureShortcuts();
                 theme.NormalizeFullRateApps();
                 return theme;

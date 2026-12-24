@@ -28,7 +28,8 @@ internal static class AutoStart
     {
         try
         {
-            var psi = new ProcessStartInfo("schtasks.exe", args)
+            string schtasks = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
+            var psi = new ProcessStartInfo(schtasks, args)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,

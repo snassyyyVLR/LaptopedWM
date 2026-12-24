@@ -20,6 +20,26 @@ internal static class AtomicFile
         WriteAllBytes(path, bytes);
     }
 
+    /// <summary>Reads the live file, falling back to the sibling ".bak" left by <see cref="Write"/>
+    /// when the live file is missing. Returns null when neither exists.</summary>
+    public static string? ReadAllTextOrBackup(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) return File.ReadAllText(path);
+        }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+
+        string bak = path + ".bak";
+        if (File.Exists(bak))
+        {
+            Log.Write($"Recovered missing {Path.GetFileName(path)} from .bak");
+            return File.ReadAllText(bak);
+        }
+        return null;
+    }
+
     public static void WriteAllBytes(string path, byte[] bytes) =>
         Write(path, stream => stream.Write(bytes, 0, bytes.Length));
 

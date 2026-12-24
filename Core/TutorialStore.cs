@@ -35,8 +35,9 @@ internal static class TutorialStore
     {
         try
         {
-            if (!File.Exists(path)) return 0;
-            var data = JsonSerializer.Deserialize<Data>(File.ReadAllText(path));
+            string? json = AtomicFile.ReadAllTextOrBackup(path);
+            if (json == null) return 0;
+            var data = JsonSerializer.Deserialize<Data>(json);
             if (data == null || data.Done) return Done;
             return Math.Clamp(data.Step, 0, Done);
         }

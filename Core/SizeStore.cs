@@ -13,8 +13,8 @@ internal static class SizeStore
     {
         try
         {
-            if (!File.Exists(FilePath)) return new();
-            string json = File.ReadAllText(FilePath);
+            string? json = AtomicFile.ReadAllTextOrBackup(FilePath);
+            if (json == null) return new();
             var raw = JsonSerializer.Deserialize<Dictionary<string, float[]>>(json);
             if (raw == null) return new();
             var dict = new Dictionary<string, Vector2>();

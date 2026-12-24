@@ -1,0 +1,55 @@
+name: Bug report
+description: Report a crash, wrong behavior, rendering/capture issue, or layout problem.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Attach your log.** Copy `%APPDATA%\LaptopedWM\LaptopedWM.log` into the Log field below
+        (usually `C:\Users\<you>\AppData\Roaming\LaptopedWM\LaptopedWM.log`). It can contain window
+        titles and app names — remove anything you do not want to share. A tail from right after
+        the issue is most useful.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What went wrong, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open the canvas with ...
+        2. Drag ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: LaptopedWM version
+      description: From File properties or tray → Check for updates.
+      placeholder: e.g. 1.9.4
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows version and display setup
+      description: Windows build, monitor count/resolution/scale, and laptop or touchpad model if relevant.
+      placeholder: e.g. Windows 11 24H2, 1 monitor 1920×1080 @ 100%, laptop touchpad
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Drag `%APPDATA%\LaptopedWM\LaptopedWM.log` here, or paste the relevant lines.
+      render: text
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or extra context
+      description: Optional screenshots, settings (theme.json), or other details.

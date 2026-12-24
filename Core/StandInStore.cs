@@ -16,8 +16,9 @@ internal static class StandInStore
     {
         try
         {
-            if (!File.Exists(path)) return new();
-            var list = JsonSerializer.Deserialize<List<StandIn>>(File.ReadAllText(path));
+            string? json = AtomicFile.ReadAllTextOrBackup(path);
+            if (json == null) return new();
+            var list = JsonSerializer.Deserialize<List<StandIn>>(json);
             if (list == null) return new();
             list.RemoveAll(s => s == null);
             foreach (var s in list)

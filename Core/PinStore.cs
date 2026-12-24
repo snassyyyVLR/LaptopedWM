@@ -14,8 +14,9 @@ internal static class PinStore
     {
         try
         {
-            if (!File.Exists(FilePath)) return new();
-            var list = JsonSerializer.Deserialize<List<Pin>>(File.ReadAllText(FilePath));
+            string? json = AtomicFile.ReadAllTextOrBackup(FilePath);
+            if (json == null) return new();
+            var list = JsonSerializer.Deserialize<List<Pin>>(json);
             if (list == null) return new();
 
             list.RemoveAll(p => p.Kind == PinKind.Image &&

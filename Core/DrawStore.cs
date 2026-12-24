@@ -12,8 +12,9 @@ internal static class DrawStore
     {
         try
         {
-            if (!File.Exists(FilePath)) return new();
-            return JsonSerializer.Deserialize<List<Stroke>>(File.ReadAllText(FilePath)) ?? new();
+            string? json = AtomicFile.ReadAllTextOrBackup(FilePath);
+            if (json == null) return new();
+            return JsonSerializer.Deserialize<List<Stroke>>(json) ?? new();
         }
         catch (Exception ex) { Log.Ex("DrawStore.Load", ex); return new(); }
     }

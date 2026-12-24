@@ -309,6 +309,15 @@ internal sealed partial class OverlayForm : Form
 
         Visible = false;
 
+        var consentTimer = new System.Windows.Forms.Timer { Interval = 700 };
+        consentTimer.Tick += (_, _) =>
+        {
+            consentTimer.Stop();
+            consentTimer.Dispose();
+            ShowTouchpadTakeoverConsentIfNeeded();
+        };
+        consentTimer.Start();
+
         var updateTimer = new System.Windows.Forms.Timer { Interval = 4000 };
         updateTimer.Tick += async (_, _) =>
         {
@@ -337,6 +346,27 @@ internal sealed partial class OverlayForm : Form
             none.Created += (_, _) => BringTaskDialogToFront(none);
             try { TaskDialog.ShowDialog(none); }
             catch (Exception ex) { Core.Log.Ex("UpdateChecker.ShowUpToDate", ex); }
+            return;
+        }
+
+        if (!UpdateSecurity.IsSelfUpdateAllowed())
+        {
+            var portablePage = new TaskDialogPage
+            {
+                Caption = "LaptopedWM",
+                Heading = $"Update available: {info.Tag}",
+                Text = "This portable copy of LaptopedWM is outside Program Files, so it will not " +
+                       "replace itself. Download the latest release from GitHub instead.",
+                Icon = TaskDialogIcon.Information,
+            };
+            var openPage = new TaskDialogButton("Open release page");
+            portablePage.Buttons.Add(openPage);
+            portablePage.Buttons.Add(new TaskDialogButton("Later"));
+            portablePage.Created += (_, _) => BringTaskDialogToFront(portablePage);
+            TaskDialogButton portableResult;
+            try { portableResult = TaskDialog.ShowDialog(portablePage); }
+            catch (Exception ex) { Core.Log.Ex("UpdateChecker.ShowPortablePrompt", ex); return; }
+            if (portableResult == openPage) OpenReleasePage(info.ReleaseUrl);
             return;
         }
 
@@ -388,12 +418,24 @@ internal sealed partial class OverlayForm : Form
 
     private static void OpenReleasePage(string url)
     {
-        try
+        if (!ShellLauncher.TryLaunch(url))
+            ShowLaunchError("Could not open the release page",
+                "LaptopedWM could not open the browser through the Windows shell.\n\n" + url);
+    }
+
+    private static void ShowLaunchError(string heading, string detail)
+    {
+        var page = new TaskDialogPage
         {
-            System.Diagnostics.Process.Start(
-                new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
-        }
-        catch (Exception ex) { Core.Log.Ex("UpdateChecker.OpenUrl", ex); }
+            Caption = "LaptopedWM",
+            Heading = heading,
+            Text = detail,
+            Icon = TaskDialogIcon.Error,
+        };
+        page.Buttons.Add(new TaskDialogButton("OK"));
+        page.Created += (_, _) => BringTaskDialogToFront(page);
+        try { TaskDialog.ShowDialog(page); }
+        catch (Exception ex) { Core.Log.Ex("ShowLaunchError", ex); }
     }
 
     private async Task InstallUpdateAsync(UpdateInfo info)
@@ -627,6 +669,8 @@ internal sealed partial class OverlayForm : Form
     private HashSet<IntPtr> _lastScanHwnds = new();
     private bool _pauseCapturesForFullscreen;
     private readonly HashSet<IntPtr> _fullRateHwnds = new();
+    private Rectangle _overlayMonitorBounds = Rectangle.Empty;
+    private IntPtr _overlayAnchorHwnd;
 
     /// <summary>True when the window's app is in the full-rate preview exceptions list.</summary>
     private static bool IsFullRateWindow(IntPtr hwnd) =>
@@ -639,7 +683,16 @@ internal sealed partial class OverlayForm : Form
         _fullRateHwnds.Clear();
         if (AppTheme.FullRatePreviewApps.Count > 0)
             foreach (var it in _allWindows)
-                if (IsFullRateWindow(it.Hwnd)) _fullRateHwnds.Add(it.Hwnd);
+            {
+                // Minimized windows are not rendered live; skip them so they do not keep the
+                // overlay polling at 60 Hz. AppKey already starts with the normalized process name,
+                // avoiding an OpenProcess call per window.
+                if (it.IsMinimized) continue;
+                string appKey = it.AppKey;
+                int sep = appKey.IndexOf('|');
+                string processName = sep > 0 ? appKey[..sep] : appKey;
+                if (AppTheme.IsFullRateApp(processName)) _fullRateHwnds.Add(it.Hwnd);
+            }
         _captures?.SetFullRateWindows(_fullRateHwnds);
     }
 
@@ -933,12 +986,18 @@ internal sealed partial class OverlayForm : Form
 
     private void UpdateButtonHover(Point p)
     {
-        if (!AppTheme.ShowPaintButton) { _draw.HoverToggle = false; _draw.HoverButton = -1; return; }
-        _draw.HoverToggle = _renderer != null && _renderer.DrawToggleRect.Contains(p);
-        _draw.HoverButton = -1;
-        if (_draw.Active && _renderer != null)
-            for (int i = 0; i < Render.Renderer.ToolButtonCount; i++)
-                if (_renderer.ToolButtonRect(i).Contains(p)) { _draw.HoverButton = i; break; }
+        bool oldToggle = _draw.HoverToggle;
+        int oldButton = _draw.HoverButton;
+        if (!AppTheme.ShowPaintButton) { _draw.HoverToggle = false; _draw.HoverButton = -1; }
+        else
+        {
+            _draw.HoverToggle = _renderer != null && _renderer.DrawToggleRect.Contains(p);
+            _draw.HoverButton = -1;
+            if (_draw.Active && _renderer != null)
+                for (int i = 0; i < Render.Renderer.ToolButtonCount; i++)
+                    if (_renderer.ToolButtonRect(i).Contains(p)) { _draw.HoverButton = i; break; }
+        }
+        if (oldToggle != _draw.HoverToggle || oldButton != _draw.HoverButton) _renderDirty = true;
     }
 
     private void ToolbarClick(int i)
@@ -1190,7 +1249,8 @@ internal sealed partial class OverlayForm : Form
 
     private void UpdateStandInHover(Point p)
     {
-        _hoverStandIn = StandInHit(p);
+        int h = StandInHit(p);
+        if (h != _hoverStandIn) { _hoverStandIn = h; _renderDirty = true; }
     }
 
     private void ShowStandInMenu(Point p, StandIn s)
@@ -1241,6 +1301,7 @@ internal sealed partial class OverlayForm : Form
             Y = it.WorldPos.Y,
             W = MathF.Max(StandIn.MinWidth, it.WorldSize.X),
             H = MathF.Max(StandIn.MinHeight, it.WorldSize.Y),
+            Elevated = NativeMethods.IsProcessElevated(it.Hwnd),
         };
         _pendingSuspends.Add(new PendingSuspend { Hwnd = it.Hwnd, Data = data, StartTicks = _clock.ElapsedTicks });
         NativeMethods.PostMessage(it.Hwnd, NativeMethods.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
@@ -1254,28 +1315,24 @@ internal sealed partial class OverlayForm : Form
             ShowTutorialBalloon("LaptopedWM", "Could not find the app to reopen.");
             return;
         }
-        try
+        if (!ShellLauncher.TryLaunch(s.ExePath, null, Path.GetDirectoryName(s.ExePath),
+                s.Elevated ? "runas" : "open"))
         {
-            var psi = new System.Diagnostics.ProcessStartInfo(s.ExePath) { UseShellExecute = true };
-            string? dir = Path.GetDirectoryName(s.ExePath);
-            if (!string.IsNullOrEmpty(dir)) psi.WorkingDirectory = dir;
-            var proc = System.Diagnostics.Process.Start(psi);
-            s.Launching = true;
-            _launchingStandIns.Add(new LaunchingStandIn
-            {
-                Data = s,
-                Pid = proc?.Id ?? -1,
-                StartTicks = _clock.ElapsedTicks,
-                Before = new HashSet<IntPtr>(_lastScanHwnds),
-            });
-            Invalidate();
-        }
-        catch (Exception ex)
-        {
-            Core.Log.Ex("StandIn.Launch", ex);
             s.Launching = false;
-            ShowTutorialBalloon("LaptopedWM", "Could not start the app.");
+            ShowLaunchError("Could not reopen " + s.Title,
+                "LaptopedWM could not launch this app through the Windows shell.\n\n" + s.ExePath);
+            Invalidate();
+            return;
         }
+        s.Launching = true;
+        _launchingStandIns.Add(new LaunchingStandIn
+        {
+            Data = s,
+            Pid = -1,
+            StartTicks = _clock.ElapsedTicks,
+            Before = new HashSet<IntPtr>(_lastScanHwnds),
+        });
+        Invalidate();
     }
 
     private void PollStandIns()
@@ -1437,12 +1494,13 @@ internal sealed partial class OverlayForm : Form
 
     private void LaunchQuickLaunchItem(string path)
     {
-        try
+        if (!ShellLauncher.TryLaunch(path))
         {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
-            HideOverlay();
+            ShowLaunchError("Could not open this item",
+                "LaptopedWM could not launch it through the Windows shell.\n\n" + path);
+            return;
         }
-        catch (Exception ex) { Core.Log.Ex("QuickLaunch", ex); }
+        HideOverlay();
     }
 
     private void ShowWidgetMenu(Point p, Widget w)
@@ -1499,7 +1557,8 @@ internal sealed partial class OverlayForm : Form
 
     private void UpdateWidgetHover(Point p)
     {
-        _hoverWidget = WidgetHit(p);
+        int h = WidgetHit(p);
+        if (h != _hoverWidget) { _hoverWidget = h; _renderDirty = true; }
     }
 
     private void CompleteTutorialStep(TutorialStep step)
@@ -1546,6 +1605,7 @@ internal sealed partial class OverlayForm : Form
         bool active = _tutorialStep < TutorialStore.Done && !_showCheatsheet && !Drilled && _renderer != null;
         bool overSkip = active && _renderer!.TutorialSkipRect.Contains(p);
         bool overPanel = active && _renderer!.TutorialPanelRect.Contains(p);
+        if (_tutorialSkipHover != overSkip) _renderDirty = true;
         _tutorialSkipHover = overSkip;
         if (overSkip) Cursor = Cursors.Hand;
         else if (overPanel) Cursor = Cursors.Default;
@@ -1729,12 +1789,12 @@ internal sealed partial class OverlayForm : Form
 
     private void CommitGhost(GhostTile g)
     {
-        try
+        if (!string.IsNullOrEmpty(g.Exe) && File.Exists(g.Exe) &&
+            !ShellLauncher.TryLaunch(g.Exe))
         {
-            if (!string.IsNullOrEmpty(g.Exe) && File.Exists(g.Exe))
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(g.Exe) { UseShellExecute = true });
+            ShowLaunchError("Could not open " + g.Title,
+                "LaptopedWM could not launch this app through the Windows shell.\n\n" + g.Exe);
         }
-        catch (Exception ex) { Core.Log.Ex("ghost launch", ex); }
         HideOverlay();
     }
 
@@ -1891,6 +1951,8 @@ internal sealed partial class OverlayForm : Form
 
     private void UpdatePinHover(Point p)
     {
+        int oldPin = _hoverPin;
+        bool oldClose = _hoverPinClose;
         _hoverPin = -1;
         _hoverPinClose = false;
         for (int i = _visiblePins.Count - 1; i >= 0; i--)
@@ -1900,9 +1962,10 @@ internal sealed partial class OverlayForm : Form
             var s = new System.Drawing.RectangleF(tl.X, tl.Y, br.X - tl.X, br.Y - tl.Y);
             if (s.Width < 30f || s.Height < 24f) continue;
             var cr = Render.Renderer.CloseButtonRect(s.X, s.Y, s.Width, s.Height);
-            if (cr.Contains(p.X, p.Y)) { _hoverPin = i; _hoverPinClose = true; return; }
-            if (s.Contains(p.X, p.Y)) { _hoverPin = i; _hoverPinClose = false; return; }
+            if (cr.Contains(p.X, p.Y)) { _hoverPin = i; _hoverPinClose = true; break; }
+            if (s.Contains(p.X, p.Y)) { _hoverPin = i; _hoverPinClose = false; break; }
         }
+        if (oldPin != _hoverPin || oldClose != _hoverPinClose) _renderDirty = true;
     }
 
     private void ExitDrill()
@@ -2002,11 +2065,63 @@ internal sealed partial class OverlayForm : Form
         }
     }
 
-    private void ShowCanvas()
+    /// <summary>Monitor bounds for the overlay: the monitor showing the foreground window (or the
+    /// cursor when no window rect is available). Keeps a single per-monitor DPI surface instead
+    /// of spanning the virtual-screen bounding box.</summary>
+    private Rectangle ResolveOverlayMonitorBounds(IntPtr targetWindow)
     {
+        var monitors = new List<Rectangle>();
+        try { foreach (var s in Screen.AllScreens) monitors.Add(s.Bounds); } catch { }
+        Rectangle fallback = Screen.PrimaryScreen?.Bounds ??
+            (monitors.Count > 0 ? monitors[0] : SystemInformation.VirtualScreen);
 
-        var vs = SystemInformation.VirtualScreen;
-        Bounds = new Rectangle(vs.X, vs.Y, vs.Width, vs.Height - 1);
+        Rectangle? winRect = null;
+        if (targetWindow != IntPtr.Zero && NativeMethods.IsWindow(targetWindow))
+        {
+            NativeMethods.RECT wr;
+            if ((!NativeMethods.GetExtendedFrameBounds(targetWindow, out wr) &&
+                 !NativeMethods.GetWindowRect(targetWindow, out wr)) || wr.Width <= 0 || wr.Height <= 0)
+            {
+                // Fall back to the cursor monitor when the anchor window is gone or minimized.
+            }
+            else
+            {
+                winRect = Rectangle.FromLTRB(wr.Left, wr.Top, wr.Right, wr.Bottom);
+            }
+        }
+        return MonitorGeometry.PickMonitor(monitors, winRect, Cursor.Position, fallback);
+    }
+
+    private void ReassertOverlayBounds()
+    {
+        if (_open && _overlayMonitorBounds != Rectangle.Empty && Bounds != _overlayMonitorBounds)
+            Bounds = _overlayMonitorBounds;
+        if (!_open || ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
+        _camera.Viewport = new Vector2(ClientSize.Width, ClientSize.Height);
+        _renderer?.Resize(ClientSize.Width, ClientSize.Height);
+        ApplySafeArea();
+        _renderDirty = true;
+    }
+
+    /// <summary>Display hot-plug / resolution / DPI change while the overlay is open: re-pick the
+    /// monitor, keep the overlay covering it, and refit the canvas if the monitor changed.</summary>
+    private void HandleDisplayTopologyChange()
+    {
+        if (!_open) return;
+        Rectangle target = ResolveOverlayMonitorBounds(_overlayAnchorHwnd);
+        bool changed = target != _overlayMonitorBounds;
+        if (target != Rectangle.Empty) _overlayMonitorBounds = target;
+        ReassertOverlayBounds();
+        if (changed && !_committing && _tileDrag < 0 && _tileResize < 0 && _items.Count > 0)
+            _camera.FitAll(_items, animate: false);
+    }
+
+    private void ShowCanvas(IntPtr targetWindow = default)
+    {
+        _overlayAnchorHwnd = targetWindow;
+        Rectangle targetBounds = ResolveOverlayMonitorBounds(targetWindow);
+        _overlayMonitorBounds = targetBounds;
+        if (Bounds != targetBounds) Bounds = targetBounds;
 
         _committing = false;
         _commitElapsed = 0f;
@@ -2266,9 +2381,10 @@ internal sealed partial class OverlayForm : Form
         if (wr.Width <= 0 || wr.Height <= 0 || wr.Left <= -30000 || wr.Top <= -30000) return false;
 
         float winW = wr.Width, winH = wr.Height;
-        var winCenterClient = new Vector2(
-            (wr.Left - Bounds.X) + winW * 0.5f,
-            (wr.Top - Bounds.Y) + winH * 0.5f);
+        Point origin = PointToScreen(Point.Empty);
+        var (winCx, winCy) = MonitorGeometry.WindowCenterInClient(
+            Rectangle.FromLTRB(wr.Left, wr.Top, wr.Right, wr.Bottom), origin);
+        var winCenterClient = new Vector2(winCx, winCy);
         zoom = winW / Math.Max(1f, it.WorldSize.X);
         center = it.WorldCenter - (winCenterClient - _camera.Viewport * 0.5f) / zoom;
         return true;
@@ -2335,10 +2451,12 @@ internal sealed partial class OverlayForm : Form
     private void ApplySafeArea()
     {
         if (_renderer == null) return;
-        var screen = Screen.PrimaryScreen;
-        if (screen == null) { _renderer.SetSafeArea(0, 0); _safeTopPx = _safeBottomPx = 0; return; }
-        float top = Math.Max(0, screen.WorkingArea.Top - Bounds.Top);
-        float bottom = Math.Max(0, Bounds.Bottom - screen.WorkingArea.Bottom);
+        Rectangle monitor = _overlayMonitorBounds != Rectangle.Empty
+            ? _overlayMonitorBounds
+            : ResolveOverlayMonitorBounds(_overlayAnchorHwnd);
+        Rectangle workArea = monitor;
+        try { workArea = Screen.FromRectangle(monitor)?.WorkingArea ?? monitor; } catch { }
+        var (top, bottom) = MonitorGeometry.SafeAreaInsets(monitor, workArea);
         _safeTopPx = top;
         _safeBottomPx = bottom;
         _renderer.SetSafeArea(top, bottom);
@@ -2352,13 +2470,11 @@ internal sealed partial class OverlayForm : Form
             using var p = System.Diagnostics.Process.GetProcessById((int)pid);
             string? exe = p.MainModule?.FileName;
             if (string.IsNullOrEmpty(exe)) return;
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, "-control play")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            });
+            string? dir = Path.GetDirectoryName(exe);
+            if (!ShellLauncher.TryLaunch(exe, "-control play", dir))
+                Core.Log.Write("Wallpaper Engine could not be resumed through the shell");
         }
-        catch { }
+        catch (Exception ex) { Core.Log.Ex("ResumeWallpaperEngine", ex); }
     }
 
     private bool _iconsHidden;
@@ -2456,6 +2572,10 @@ internal sealed partial class OverlayForm : Form
         {
             _renderer?.ApplyTheme(AppTheme); ApplyTunables(); SyncWallpaper(true);
             ApplyHotkeys();
+            // Explicitly turning takeover back on in Settings is consent.
+            if (AppTheme.TrackpadEnabled && AppTheme.TakeOverSystemTouchpadGestures &&
+                AppTheme.TouchpadTakeoverConsent != 1)
+                AppTheme.TouchpadTakeoverConsent = 1;
             RefreshFullRateWindows();
             ApplyPreviewScale();
             RefreshVisibleWidgets();
@@ -2529,6 +2649,7 @@ internal sealed partial class OverlayForm : Form
             _captures.PauseWallpaper();
             _captures.TrimCaches();
         }
+        _renderer?.OnOverlayHidden();
         Hide();
         if (completingTutorialClose) CompleteTutorialStep(TutorialStep.CloseOverlay);
         if (_tutorialReopenPending)
@@ -2582,7 +2703,7 @@ internal sealed partial class OverlayForm : Form
                 IsFullscreenAppWindow(fgWin) && !IsFullRateWindow(fgWin);
 
             _quickIndex = (shift && _items.Count > 1) ? _items.Count - 1 : 0;
-            ShowCanvas();
+            ShowCanvas(fgWin);
         }
         catch (Exception ex)
         {
@@ -2627,9 +2748,58 @@ internal sealed partial class OverlayForm : Form
         catch (Exception ex) { Core.Log.Ex("OnApplicationExit", ex); }
     }
 
+    /// <summary>One-time consent before taking over Windows' native touchpad gestures. Any result
+    /// other than explicit acceptance leaves the system settings untouched and is remembered as
+    /// declined, so the prompt never repeats.</summary>
+    private void ShowTouchpadTakeoverConsentIfNeeded()
+    {
+        if (_exitRequested != 0) return;
+        if (!AppTheme.TrackpadEnabled || !AppTheme.TakeOverSystemTouchpadGestures) return;
+        if (AppTheme.TouchpadTakeoverConsent != 0) return;
+
+        var page = new TaskDialogPage
+        {
+            Caption = "LaptopedWM",
+            Heading = "Use LaptopedWM trackpad gestures?",
+            Text = "While LaptopedWM is running it turns off Windows' three-finger slide and " +
+                   "four-finger tap gestures so three-finger swipes open the canvas instead.\n\n" +
+                   "Your original Windows settings are saved first and restored when LaptopedWM exits. " +
+                   "You can change this later in Settings → Trackpad.",
+            Icon = TaskDialogIcon.Information,
+        };
+        var accept = new TaskDialogButton("Use LaptopedWM gestures");
+        var decline = new TaskDialogButton("Keep Windows gestures");
+        page.Buttons.Add(accept);
+        page.Buttons.Add(decline);
+        page.Created += (_, _) => BringTaskDialogToFront(page);
+
+        TaskDialogButton? result;
+        try { result = TaskDialog.ShowDialog(page); }
+        catch (Exception ex)
+        {
+            Core.Log.Ex("TouchpadConsent.ShowDialog", ex);
+            result = null;
+        }
+
+        if (result == accept)
+        {
+            AppTheme.TouchpadTakeoverConsent = 1;
+            Core.Log.Write("Touchpad: takeover consent accepted");
+        }
+        else
+        {
+            AppTheme.TouchpadTakeoverConsent = 2;
+            AppTheme.TakeOverSystemTouchpadGestures = false;
+            Core.Log.Write("Touchpad: takeover consent declined");
+        }
+        ThemeStore.Save(AppTheme);
+        ApplySystemTouchpadTakeover();
+    }
+
     private void ApplySystemTouchpadTakeover()
     {
-        bool takeover = AppTheme.TrackpadEnabled && AppTheme.TakeOverSystemTouchpadGestures;
+        bool takeover = AppTheme.TrackpadEnabled && AppTheme.TakeOverSystemTouchpadGestures &&
+            AppTheme.HasTouchpadTakeoverConsent;
         if (_touchpadRaw != null) _touchpadRaw.TakeOverSystemGestures = takeover;
         SystemTouchpadSettings.ApplyTakeover(takeover);
     }
@@ -3112,21 +3282,47 @@ internal sealed partial class OverlayForm : Form
 
     private long _lastFrameTicks;
     private const double TargetFrameMs = 15.5; // cap redraw at ~60 fps even on 120/144 Hz panels
+    private bool _onBatteryCached;
+    private long _onBatteryTicks;
+
+    private bool IsBatterySaverActive()
+    {
+        if (AppTheme.BatterySaver) return true;
+        if (!AppTheme.BatterySaverAuto) return false;
+        long now = _clock.ElapsedTicks;
+        if (_onBatteryTicks == 0 ||
+            (now - _onBatteryTicks) * 1000.0 / Stopwatch.Frequency >= 1000.0)
+        {
+            _onBatteryTicks = now;
+            _onBatteryCached = IsOnBattery();
+        }
+        return _onBatteryCached;
+    }
+
+    /// <summary>Render decision kept pure so tests can assert that a static overlay (including a
+    /// configured full-rate app with no new frame) does not redraw.</summary>
+    internal static bool ShouldRenderFrame(bool captureChanged, bool renderDirty, bool animating,
+        double sinceRenderMs) =>
+        captureChanged || renderDirty || animating || sinceRenderMs >= 250.0;
+
+    internal static double IdleFrameIntervalMs(bool batterySaver) => batterySaver ? 100.0 : 33.0;
 
     private void OnIdle(object? sender, EventArgs e)
     {
         while (_open && !MessagePending())
         {
-            long now = _clock.ElapsedTicks;
-            double frameMs = CurrentFrameIntervalMs();
+            double frameMs = CurrentFrameIntervalMs(IsBatterySaverActive());
             if (_lastFrameTicks != 0)
             {
-                double sinceMs = (now - _lastFrameTicks) * 1000.0 / Stopwatch.Frequency;
+                double sinceMs = (_clock.ElapsedTicks - _lastFrameTicks) * 1000.0 / Stopwatch.Frequency;
                 if (sinceMs < frameMs)
                 {
-                    int wait = (int)Math.Ceiling(frameMs - sinceMs);
-                    if (wait > 0) System.Threading.Thread.Sleep(Math.Min(wait, 16));
+                    // Sleep in short slices so input wakes the loop quickly, but do not run Frame
+                    // until the full frame interval has elapsed (battery saver idles at 10 fps).
+                    int wait = (int)Math.Ceiling(Math.Min(frameMs - sinceMs, 16.0));
+                    if (wait > 0) System.Threading.Thread.Sleep(wait);
                     if (!_open || MessagePending()) break;
+                    continue;
                 }
             }
             _lastFrameTicks = _clock.ElapsedTicks;
@@ -3136,21 +3332,23 @@ internal sealed partial class OverlayForm : Form
     }
 
     /// <summary>
-    /// 60 fps while the canvas is interacting/animating; 30 fps when idle (matching the live
-    /// preview update cadence) so a static overlay does not render twice per captured frame.
-    /// Input still wakes the message loop immediately; the next frame switches back to 60 fps.
+    /// 60 fps while the canvas is interacting/animating, 60 Hz polling while a full-rate app can
+    /// produce frames, 30 fps idle normally and 10 Hz idle in battery saver (matching the live
+    /// capture cadence). A static full-rate app does not force continuous renders.
     /// </summary>
-    private double CurrentFrameIntervalMs()
+    private double CurrentFrameIntervalMs(bool batterySaver)
     {
-        if (_committing || _opening || _spawnFade < 1f || _tintFade < 1f || _camera.IsSettling ||
-            (_fullRateHwnds.Count > 0 && !_pauseCapturesForFullscreen) ||
-            _draw.Active || _connectMode ||
-            _mouseDown || _dragged || _tileDrag >= 0 || _tileResize >= 0 || _pinDrag >= 0 ||
-            _pinResizeDrag || _widgetDrag >= 0 || _widgetResizeDrag || _standInDrag >= 0 ||
-            _wsLabelDrag != null || (_renderer?.HasActiveAnimations ?? false))
+        if (IsAnimatingOrInteracting() || (_fullRateHwnds.Count > 0 && !_pauseCapturesForFullscreen))
             return TargetFrameMs;
-        return 33.0;
+        return IdleFrameIntervalMs(batterySaver);
     }
+
+    private bool IsAnimatingOrInteracting() =>
+        _committing || _opening || _spawnFade < 1f || _tintFade < 1f || _camera.IsSettling ||
+        _draw.Active || _connectMode ||
+        _mouseDown || _dragged || _tileDrag >= 0 || _tileResize >= 0 || _pinDrag >= 0 ||
+        _pinResizeDrag || _widgetDrag >= 0 || _widgetResizeDrag || _standInDrag >= 0 ||
+        _wsLabelDrag != null || (_renderer?.HasActiveAnimations ?? false);
 
     private static bool MessagePending() =>
         NativeMethods.PeekMessage(out _, IntPtr.Zero, 0, 0, NativeMethods.PM_NOREMOVE);
@@ -3164,18 +3362,22 @@ internal sealed partial class OverlayForm : Form
 
     private void UpdateHover(Point p)
     {
+        int oldIndex = _hoverIndex;
+        bool oldClose = _hoverClose;
         _hoverIndex = -1;
         _hoverClose = false;
-        if (_renderer == null) return;
-
-        for (int i = _items.Count - 1; i >= 0; i--)
+        if (_renderer != null)
         {
-            var s = _renderer.LiftedTileScreenRect(_camera, _items, i);
-            if (s.Width < 60f || s.Height < 40f) continue;
-            var cr = Render.Renderer.CloseButtonRect(s.X, s.Y, s.Width, s.Height);
-            if (cr.Contains(p.X, p.Y)) { _hoverIndex = i; _hoverClose = true; return; }
-            if (s.Contains(p.X, p.Y)) { _hoverIndex = i; _hoverClose = false; return; }
+            for (int i = _items.Count - 1; i >= 0; i--)
+            {
+                var s = _renderer.LiftedTileScreenRect(_camera, _items, i);
+                if (s.Width < 60f || s.Height < 40f) continue;
+                var cr = Render.Renderer.CloseButtonRect(s.X, s.Y, s.Width, s.Height);
+                if (cr.Contains(p.X, p.Y)) { _hoverIndex = i; _hoverClose = true; break; }
+                if (s.Contains(p.X, p.Y)) { _hoverIndex = i; _hoverClose = false; break; }
+            }
         }
+        if (oldIndex != _hoverIndex || oldClose != _hoverClose) _renderDirty = true;
     }
 
     private void CloseTile(WindowItem it)
@@ -3273,7 +3475,7 @@ internal sealed partial class OverlayForm : Form
 
             if (_warmup > 0f) _warmup -= dt;
             _captureT += dt;
-            bool batterySaver = AppTheme.BatterySaver || (AppTheme.BatterySaverAuto && IsOnBattery());
+            bool batterySaver = IsBatterySaverActive();
             if (_renderer != null)
             {
                 _renderer.BatterySaverActive = batterySaver;
@@ -3349,8 +3551,8 @@ internal sealed partial class OverlayForm : Form
             // otherwise stops presenting entirely instead of redrawing 30 times a second.
             double sinceRenderMs = _lastRenderTicks == 0 ? double.MaxValue :
                 (_clock.ElapsedTicks - _lastRenderTicks) * 1000.0 / Stopwatch.Frequency;
-            bool smooth = CurrentFrameIntervalMs() <= TargetFrameMs + 0.01;
-            bool renderNow = captureChanged || _renderDirty || smooth || sinceRenderMs >= 250.0;
+            bool renderNow = ShouldRenderFrame(captureChanged, _renderDirty,
+                IsAnimatingOrInteracting(), sinceRenderMs);
             if (!renderNow)
             {
                 if (finalizeCommit) FinalizeCommit();
@@ -4028,7 +4230,10 @@ internal sealed partial class OverlayForm : Form
                 _tileDragClickable = false; _tileDragMoved = false;
                 _dragBefore = null;
                 _savedZoom = _camera.Zoom;
-                WindowTiling.SnapSideBySide(left, right, Handle);
+                IntPtr anchor = (_tileDrag >= 0 && _tileDrag < _items.Count && _items[_tileDrag].Hwnd != IntPtr.Zero)
+                    ? _items[_tileDrag].Hwnd
+                    : left;
+                WindowTiling.SnapSideBySide(left, right, anchor);
                 HideOverlay();
                 return;
             }

@@ -57,6 +57,9 @@ internal sealed class Theme
     public bool AdaptivePan { get; set; } = true;
     public int AdaptivePanMs { get; set; } = 260;
     public bool TakeOverSystemTouchpadGestures { get; set; } = true;
+    // First-run consent before rewriting Windows' own touchpad gesture settings:
+    // 0 = not asked yet, 1 = accepted, 2 = declined.
+    public int TouchpadTakeoverConsent { get; set; } = 0;
     public bool GestureThreeFingerSwipes { get; set; } = true;
     public bool GestureFourFingerSwipes { get; set; } = true;
     public bool GestureFourFingerPinch { get; set; } = true;
@@ -85,6 +88,9 @@ internal sealed class Theme
             if (string.Equals(app, processName, StringComparison.OrdinalIgnoreCase)) return true;
         return false;
     }
+
+    /// <summary>True when the user accepted the first-run touchpad takeover consent.</summary>
+    public bool HasTouchpadTakeoverConsent => TouchpadTakeoverConsent == 1;
 
     /// <summary>Normalizes process names from theme.json (".exe" suffixes, paths, duplicates).</summary>
     public void NormalizeFullRateApps()
@@ -209,6 +215,7 @@ internal sealed class Theme
         AdaptivePan = AdaptivePan,
         AdaptivePanMs = AdaptivePanMs,
         TakeOverSystemTouchpadGestures = TakeOverSystemTouchpadGestures,
+        TouchpadTakeoverConsent = TouchpadTakeoverConsent,
         GestureThreeFingerSwipes = GestureThreeFingerSwipes,
         GestureFourFingerSwipes = GestureFourFingerSwipes,
         GestureFourFingerPinch = GestureFourFingerPinch,

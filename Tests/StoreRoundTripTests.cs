@@ -100,6 +100,24 @@ public class StoreRoundTripTests : IDisposable
         Assert.Equal(new Vector2(-12.75f, 33.5f), loaded.BookmarkOffset["2"]);
     }
 
+    [Fact]
+    public void ViewStateStore_LoadFallsBackToBackupWhenLiveFileIsMissing()
+    {
+        string file = PathOf("recover.json");
+        var first = new ViewStateData();
+        first.Focus["1"] = "first";
+        var second = new ViewStateData();
+        second.Focus["1"] = "second";
+
+        ViewStateStore.Save(first, file);
+        ViewStateStore.Save(second, file);
+        File.Delete(file);
+
+        ViewStateData loaded = ViewStateStore.Load(file);
+
+        Assert.Equal("first", loaded.Focus["1"]);
+    }
+
     private static void AssertAllDictionariesPresent(ViewStateData data)
     {
         Assert.NotNull(data.Bookmarks);

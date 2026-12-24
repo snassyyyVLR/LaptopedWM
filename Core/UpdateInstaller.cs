@@ -96,6 +96,17 @@ internal static class UpdateInstaller
                 Log.Write($"UpdateInstaller.StartHelper: rejected target {targetFull}: {targetError}");
                 return false;
             }
+            if (!UpdateSecurity.IsSelfUpdateAllowedFor(targetFull))
+            {
+                Log.Write($"UpdateInstaller.StartHelper: self-update is disabled for portable copy {targetFull}");
+                return false;
+            }
+            if (!UpdateSecurity.IsPathInUpdateRoot(downloadedExePath) ||
+                UpdateSecurity.IsReparsePoint(downloadedExePath))
+            {
+                Log.Write($"UpdateInstaller.StartHelper: helper payload is not in the admin-only update directory: {downloadedExePath}");
+                return false;
+            }
             // The app may only update itself; OverlayForm passes Environment.ProcessPath.
             string? processPath = Environment.ProcessPath;
             if (!string.IsNullOrWhiteSpace(processPath) &&
@@ -260,6 +271,9 @@ internal static class UpdateInstaller
                 LaunchApp(targetFull, targetDir);
                 return;
             }
+            if (!UpdateSecurity.IsPathInUpdateRoot(helperExe) || UpdateSecurity.IsReparsePoint(helperExe))
+                throw new InvalidOperationException(
+                    "The update helper is not running from the admin-only update directory.");
 
             // The payload is this running helper exe. Re-hash it before touching the target so a
             // swapped/replaced helper file never gets installed on the expected hash's authority.
@@ -301,7 +315,7 @@ internal static class UpdateInstaller
 
             Log.Write($"UpdateInstaller.ApplyUpdate: replaced {targetFull}");
 
-            markerPath = Path.Combine(Path.GetTempPath(), $"LaptopedWM-update-ok-{Guid.NewGuid():N}.txt");
+            markerPath = UpdateSecurity.NewMarkerPath();
             if (LaunchNewAndAwaitConfirmation(targetFull, targetDir, markerPath))
             {
                 // Confirmed startup: keep the .bak for manual rollback and remove the marker.

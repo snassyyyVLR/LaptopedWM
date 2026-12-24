@@ -275,18 +275,92 @@ public class UpdateCheckerTests
     // ---------- Unique update download destinations / stale cleanup ----------
 
     [Fact]
-    public void NewUpdateDownloadPathIsUniqueTempExe()
+    public void NewUpdateDownloadPathIsUniqueAdminOnlyExe()
     {
         string a = UpdateChecker.NewUpdateDownloadPath();
         string b = UpdateChecker.NewUpdateDownloadPath();
 
         Assert.NotEqual(a, b);
-        string tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
-        Assert.Equal(tempRoot, Path.GetFullPath(Path.GetDirectoryName(a)!).TrimEnd(Path.DirectorySeparatorChar));
+        string root = Path.GetFullPath(UpdateSecurity.UpdateRoot).TrimEnd(Path.DirectorySeparatorChar);
+        Assert.Equal(root, Path.GetFullPath(Path.GetDirectoryName(a)!).TrimEnd(Path.DirectorySeparatorChar));
         Assert.Equal(".exe", Path.GetExtension(a));
         Assert.True(UpdateChecker.IsUpdateDownloadFileName(a));
+        Assert.False(UpdateSecurity.IsPathInUpdateRoot(Path.Combine(Path.GetTempPath(), "evil.exe")));
         // The old versioned name still matches too, so stale cleanup covers old artifacts.
         Assert.True(UpdateChecker.IsUpdateDownloadFileName("LaptopedWM-update-1.7.2.exe"));
+    }
+
+    [Fact]
+    public async Task DownloadUpdateRefusesUserWritableDestination()
+    {
+        string bad = Path.Combine(Path.GetTempPath(), $"LaptopedWM-update-{Guid.NewGuid():N}.exe");
+        var info = new UpdateInfo
+        {
+            Tag = "v9.9.9",
+            Version = new Version(9, 9, 9),
+            ExeUrl = "https://example.invalid/LaptopedWM.exe",
+            Sha256Url = "https://example.invalid/SHA256SUMS.txt",
+            ReleaseUrl = "https://example.invalid/release",
+        };
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => UpdateChecker.DownloadUpdateAsync(info, bad, null, CancellationToken.None));
+        Assert.False(File.Exists(bad));
+    }
+
+    [Fact]
+    public void SecureUpdateRootHasProtectedAdminOnlyAcl()
+    {
+        string root = UpdateSecurity.EnsureSecureUpdateRoot();
+        var info = new DirectoryInfo(root);
+        var security = info.GetAccessControl();
+        Assert.True(security.AreAccessRulesProtected);
+        var rules = security.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier))
+            .Cast<System.Security.AccessControl.FileSystemAccessRule>().ToList();
+        Assert.Contains(rules, r => r.AccessControlType == System.Security.AccessControl.AccessControlType.Allow &&
+            r.IdentityReference.Value == new System.Security.Principal.SecurityIdentifier(
+                System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null).Value &&
+            (r.FileSystemRights & System.Security.AccessControl.FileSystemRights.FullControl) ==
+                System.Security.AccessControl.FileSystemRights.FullControl);
+        Assert.DoesNotContain(rules, r => r.AccessControlType == System.Security.AccessControl.AccessControlType.Allow &&
+            r.IdentityReference.Value == new System.Security.Principal.SecurityIdentifier(
+                System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null).Value);
+    }
+
+    [Fact]
+    public void SecureUpdateRootRejectsJunctionOrSymlink()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "LaptopedWM-link-test-" + Guid.NewGuid().ToString("N"));
+        string target = Path.Combine(dir, "real");
+        string link = Path.Combine(dir, "link");
+        Directory.CreateDirectory(target);
+        try
+        {
+            try { Directory.CreateSymbolicLink(link, target); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                return; // environment cannot create symlinks; the reparse-point check is still covered in code
+            }
+            Assert.True(UpdateSecurity.IsReparsePoint(link));
+            Assert.Throws<InvalidOperationException>(() => UpdateSecurity.EnsureSecureUpdateRoot(link));
+        }
+        finally
+        {
+            try { if (Directory.Exists(link)) Directory.Delete(link); } catch { }
+            try { if (Directory.Exists(target)) Directory.Delete(target, true); } catch { }
+            try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void SelfUpdateAllowedOnlyInsideProgramFiles()
+    {
+        const string pf = @"C:\Program Files";
+        const string pf86 = @"C:\Program Files (x86)";
+        Assert.True(UpdateSecurity.IsSelfUpdateAllowedFor(@"C:\Program Files\LaptopedWM\LaptopedWM.exe", pf, pf86));
+        Assert.True(UpdateSecurity.IsSelfUpdateAllowedFor(@"C:\Program Files (x86)\LaptopedWM\LaptopedWM.exe", pf, pf86));
+        Assert.False(UpdateSecurity.IsSelfUpdateAllowedFor(@"C:\Users\me\Desktop\LaptopedWM\LaptopedWM.exe", pf, pf86));
+        Assert.False(UpdateSecurity.IsSelfUpdateAllowedFor(@"C:\Program FilesEvil\LaptopedWM.exe", pf, pf86));
+        Assert.False(UpdateSecurity.IsSelfUpdateAllowedFor(null, pf, pf86));
     }
 
     [Fact]

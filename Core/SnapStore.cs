@@ -39,10 +39,12 @@ internal static class SnapStore
     {
         string p = FileFor(appKey);
         if (File.Exists(p)) return p;
+        if (File.Exists(p + ".bak")) return p + ".bak";
         // Keep using the pre-hash snapshot cache entry when one exists; the next capture
         // replaces it under the collision-free name.
         string legacy = Path.Combine(Dir, LegacyNameFor(appKey));
-        return File.Exists(legacy) ? legacy : null;
+        if (File.Exists(legacy)) return legacy;
+        return File.Exists(legacy + ".bak") ? legacy + ".bak" : null;
     }
 
     public static void Save(string appKey, System.Drawing.Bitmap bmp)

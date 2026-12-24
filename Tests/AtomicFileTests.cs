@@ -78,4 +78,34 @@ public class AtomicFileTests : IDisposable
         Assert.False(bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF);
         Assert.Equal("héllo", new UTF8Encoding(false).GetString(bytes));
     }
+
+    [Fact]
+    public void ReadAllTextOrBackup_PrefersTheLiveFileWhenPresent()
+    {
+        string path = PathOf("store.json");
+        AtomicFile.WriteAllText(path, "first");
+        AtomicFile.WriteAllText(path, "second");
+
+        Assert.Equal("second", AtomicFile.ReadAllTextOrBackup(path));
+    }
+
+    [Fact]
+    public void ReadAllTextOrBackup_FallsBackToTheBackupWhenTheLiveFileIsMissing()
+    {
+        string path = PathOf("store.json");
+        AtomicFile.WriteAllText(path, "first");
+        AtomicFile.WriteAllText(path, "second");
+        File.Delete(path);
+
+        Assert.False(File.Exists(path));
+        Assert.Equal("first", AtomicFile.ReadAllTextOrBackup(path));
+    }
+
+    [Fact]
+    public void ReadAllTextOrBackup_ReturnsNullWhenNeitherFileExists()
+    {
+        string path = PathOf("nothing.json");
+
+        Assert.Null(AtomicFile.ReadAllTextOrBackup(path));
+    }
 }

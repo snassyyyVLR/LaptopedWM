@@ -13,14 +13,23 @@ internal static class WorkspaceStore
         try
         {
             if (!Directory.Exists(Dir)) return list;
-            foreach (var file in Directory.GetFiles(Dir, "*.json"))
+            void LoadFile(string file)
             {
                 try
                 {
-                    var ws = JsonSerializer.Deserialize<Workspace>(File.ReadAllText(file));
+                    string? json = AtomicFile.ReadAllTextOrBackup(file);
+                    if (json == null) return;
+                    var ws = JsonSerializer.Deserialize<Workspace>(json);
                     if (ws != null && ws.Members.Count >= 1) list.Add(ws);
                 }
                 catch (Exception ex) { Log.Ex("WorkspaceStore.Load.file", ex); }
+            }
+            foreach (var file in Directory.GetFiles(Dir, "*.json")) LoadFile(file);
+            // Orphaned backups whose live workspace file is missing.
+            foreach (var bak in Directory.GetFiles(Dir, "*.json.bak"))
+            {
+                string main = bak[..^4];
+                if (!File.Exists(main)) LoadFile(main);
             }
         }
         catch (Exception ex) { Log.Ex("WorkspaceStore.Load", ex); }

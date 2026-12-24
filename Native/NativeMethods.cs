@@ -251,6 +251,39 @@ internal static class NativeMethods
     public static extern bool CloseHandle(IntPtr h);
 
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private const uint TOKEN_QUERY = 0x0008;
+    private const int TokenElevation = 20;
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(IntPtr token, int infoClass, out int info,
+        int infoLength, out int returnLength);
+
+    /// <summary>True when the window's process token is elevated (e.g. an app started as admin).</summary>
+    public static bool IsProcessElevated(IntPtr hWnd)
+    {
+        try
+        {
+            GetWindowThreadProcessId(hWnd, out uint pid);
+            if (pid == 0) return false;
+            IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (h == IntPtr.Zero) return false;
+            try
+            {
+                if (!OpenProcessToken(h, TOKEN_QUERY, out IntPtr token)) return false;
+                try
+                {
+                    return GetTokenInformation(token, TokenElevation, out int elevated,
+                        sizeof(int), out _) && elevated != 0;
+                }
+                finally { CloseHandle(token); }
+            }
+            finally { CloseHandle(h); }
+        }
+        catch { return false; }
+    }
 
     public static string ProcessPath(IntPtr hWnd)
     {

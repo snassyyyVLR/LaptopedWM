@@ -200,6 +200,31 @@ internal sealed partial class OverlayForm
 
     protected override void WndProc(ref Message m)
     {
+        const int WM_DISPLAYCHANGE = 0x007E;
+        const int WM_DPICHANGED = 0x02E0;
+        if (_open && m.Msg == WM_DPICHANGED)
+        {
+            try
+            {
+                // WinForms may otherwise adopt the DPI-suggested rect and stop covering the
+                // monitor; re-assert the chosen monitor bounds after the DPI update.
+                base.WndProc(ref m);
+                ReassertOverlayBounds();
+                return;
+            }
+            catch (Exception ex) { Log.Ex("OverlayForm.WndProc(DPICHANGED)", ex); }
+        }
+        else if (_open && m.Msg == WM_DISPLAYCHANGE)
+        {
+            try
+            {
+                base.WndProc(ref m);
+                HandleDisplayTopologyChange();
+                return;
+            }
+            catch (Exception ex) { Log.Ex("OverlayForm.WndProc(DISPLAYCHANGE)", ex); }
+        }
+
         if (_open && !_committing && (m.Msg == WM_MOUSEWHEEL || m.Msg == WM_MOUSEHWHEEL))
         {
             try
@@ -737,11 +762,15 @@ internal sealed partial class OverlayForm
 
     private void UpdateBookmarkHover(Point p)
     {
+        int old = _hoverBookmarkSlot;
         _hoverBookmarkSlot = -1;
-        if (_renderer == null) return;
-        if (BookmarkHitTest(p, out int slot)) { _hoverBookmarkSlot = slot; return; }
-        if (_renderer.BookmarkAddRect.Width > 0f && _renderer.BookmarkAddRect.Contains(p.X, p.Y))
-            _hoverBookmarkSlot = 0;
+        if (_renderer != null)
+        {
+            if (BookmarkHitTest(p, out int slot)) _hoverBookmarkSlot = slot;
+            else if (_renderer.BookmarkAddRect.Width > 0f && _renderer.BookmarkAddRect.Contains(p.X, p.Y))
+                _hoverBookmarkSlot = 0;
+        }
+        if (old != _hoverBookmarkSlot) _renderDirty = true;
     }
 
     private bool BookmarkHitTest(Point p, out int slot)

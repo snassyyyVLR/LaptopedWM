@@ -21,6 +21,9 @@ internal sealed class StandIn
     public float Y { get; set; }
     public float W { get; set; }
     public float H { get; set; }
+    /// <summary>True when the suspended window's process was elevated; reopened with the "runas"
+    /// verb through the desktop shell so Windows shows its normal UAC consent prompt.</summary>
+    public bool Elevated { get; set; }
     public long CreatedUnix { get; set; } = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
     [JsonIgnore] public bool Launching { get; set; }

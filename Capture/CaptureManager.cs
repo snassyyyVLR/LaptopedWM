@@ -157,7 +157,10 @@ internal sealed class CaptureManager : IDisposable
         List<IntPtr>? heal = null;
         List<IntPtr>? drop = null;
         foreach (var (hwnd, cap) in _caps)
+        {
+            if (_fullRate.Contains(hwnd)) continue; // pumped by UpdateFullRate at 60 Hz
             changed |= PumpOne(hwnd, cap, ref heal, ref drop);
+        }
         if ((drop?.Count ?? 0) > 0 || (heal?.Count ?? 0) > 0) changed = true;
         ApplyDropHeal(drop, heal);
         try { changed |= _wallpaper?.Update() == true; } catch { }

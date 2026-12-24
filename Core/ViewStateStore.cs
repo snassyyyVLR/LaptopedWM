@@ -53,8 +53,8 @@ internal static class ViewStateStore
         try
         {
             string file = path ?? FilePath;
-            if (!File.Exists(file)) return new ViewStateData();
-            string json = File.ReadAllText(file);
+            string? json = AtomicFile.ReadAllTextOrBackup(file);
+            if (json == null) return new ViewStateData();
             var data = JsonSerializer.Deserialize<ViewStateData>(json, Options);
             if (data == null) return new ViewStateData();
             data.Bookmarks ??= new Dictionary<string, Vector2>();

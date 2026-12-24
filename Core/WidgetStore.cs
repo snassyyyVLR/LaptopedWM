@@ -12,8 +12,9 @@ internal static class WidgetStore
     {
         try
         {
-            if (!File.Exists(FilePath)) return new();
-            var list = JsonSerializer.Deserialize<List<Widget>>(File.ReadAllText(FilePath));
+            string? json = AtomicFile.ReadAllTextOrBackup(FilePath);
+            if (json == null) return new();
+            var list = JsonSerializer.Deserialize<List<Widget>>(json);
             if (list == null) return new();
             foreach (var w in list)
             {

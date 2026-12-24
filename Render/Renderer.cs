@@ -480,18 +480,31 @@ internal sealed class Renderer : IDisposable
         StepHoverSprings(items, hoverIndex, commitFade, dt);
         if (draw != null) StepButtonSprings(draw, dt);
         if (_theme.UseWallpaper && wallpaper != null) EnsureWallpaperCache(wallpaper);
+        bool bgCached = EnsureBackgroundCache(camera, wallpaper, commitFade, globalOpacity);
 
         try
         {
             _d2d.BeginDraw();
             _d2d.Transform = Matrix3x2.Identity;
-            _d2d.Clear(Theme.ToColor4(_theme.Background));
+            if (bgCached)
+            {
+                // Static backdrop (wallpaper + tint + dot grid) is cached for the current camera
+                // and theme, so idle frames do one opaque blit instead of clear + wallpaper +
+                // tint + dot geometry passes.
+                ((ID2D1RenderTarget)_d2d).DrawBitmap(_bgCache!,
+                    new Rect(0, 0, _width, _height), 1f, BitmapInterpolationMode.Linear,
+                    new Rect(0, 0, _width, _height));
+            }
+            else
+            {
+                _d2d.Clear(Theme.ToColor4(_theme.Background));
 
-            if (_theme.UseWallpaper && wallpaper != null)
-                DrawWallpaper(wallpaper);
+                if (_theme.UseWallpaper && wallpaper != null)
+                    DrawWallpaper(wallpaper);
 
-            if (_theme.ShowDots)
-                DrawDotGrid(camera, (1f - commitFade * 0.9f) * globalOpacity);
+                if (_theme.ShowDots)
+                    DrawDotGrid(camera, (1f - commitFade * 0.9f) * globalOpacity);
+            }
 
             _d2d.Transform = camera.WorldMatrix;
             float otherOpacity = (1f - commitFade) * globalOpacity;
@@ -678,6 +691,10 @@ internal sealed class Renderer : IDisposable
         _wallpaperCacheSource = null;
         _wallpaperCacheBlur = -1f;
         _wallpaperCacheW = _wallpaperCacheH = 0;
+        SafeDispose(_bgCache); _bgCache = null;
+        _bgCacheW = _bgCacheH = 0;
+        _bgHasState = false;
+        _bgWallpaperSource = null;
         SafeDispose(_toolGrab); _toolGrab = null;
         _toolGrabW = _toolGrabH = 0;
         SafeDispose(_roundStroke); _roundStroke = null;
@@ -771,8 +788,103 @@ internal sealed class Renderer : IDisposable
     private int _wallpaperCacheW, _wallpaperCacheH;
     private bool _hoverAnimating;
 
+    private ID2D1Bitmap1? _bgCache;
+    private int _bgCacheW, _bgCacheH;
+    private bool _bgHasState;
+    private ID2D1Bitmap? _bgWallpaperSource;
+    private float _bgCamX, _bgCamY, _bgCamZoom;
+    private int _bgBackground, _bgBlur, _bgTintColor, _bgTintStrength;
+    private int _bgDot, _bgDotSize, _bgDotSpacing;
+    private bool _bgUseWallpaper, _bgShowDots;
+
+    /// <summary>Builds or reuses a single opaque bitmap containing the background color, wallpaper,
+    /// tint and dot grid for the current camera/theme. Skipped during fades or live wallpapers.</summary>
+    private bool EnsureBackgroundCache(Camera camera, ID2D1Bitmap? wallpaper, float commitFade, float globalOpacity)
+    {
+        if (_width < 1 || _height < 1) return false;
+        if (commitFade > 0.0001f || globalOpacity < 0.999f) return false;
+        if (WallpaperIsLive && _theme.UseWallpaper) return false;
+        ID2D1Bitmap? wp = _theme.UseWallpaper ? wallpaper : null;
+
+        bool same = _bgHasState && _bgCache != null &&
+            _bgCacheW == _width && _bgCacheH == _height &&
+            _bgCamX == camera.Center.X && _bgCamY == camera.Center.Y && _bgCamZoom == camera.Zoom &&
+            ReferenceEquals(_bgWallpaperSource, wp) &&
+            _bgBackground == _theme.Background && _bgUseWallpaper == _theme.UseWallpaper &&
+            _bgShowDots == _theme.ShowDots && _bgBlur == _theme.BlurAmount &&
+            _bgTintColor == _theme.TintColor && _bgTintStrength == _theme.TintStrength &&
+            _bgDot == _theme.Dot && _bgDotSize == _theme.DotSize &&
+            _bgDotSpacing == _theme.DotSpacing;
+        if (same) return true;
+
+        try
+        {
+            if (_bgCache == null || _bgCacheW != _width || _bgCacheH != _height)
+            {
+                SafeDispose(_bgCache);
+                var props = new BitmapProperties1(
+                    new PixelFormat(Format.B8G8R8A8_UNorm, DcAlphaMode.Premultiplied),
+                    96f, 96f, BitmapOptions.Target);
+                _bgCache = _d2d.CreateBitmap(new SizeI(_width, _height), IntPtr.Zero, 0, props);
+                _bgCacheW = _width;
+                _bgCacheH = _height;
+            }
+
+            _d2d.Target = _bgCache;
+            _d2d.BeginDraw();
+            _d2d.Transform = Matrix3x2.Identity;
+            _d2d.Clear(Theme.ToColor4(_theme.Background));
+            if (_theme.UseWallpaper && wallpaper != null) DrawWallpaper(wallpaper);
+            if (_theme.ShowDots) DrawDotGrid(camera, 1f);
+            _d2d.Transform = Matrix3x2.Identity;
+            _d2d.EndDraw();
+            _d2d.Target = _target;
+
+            _bgHasState = true;
+            _bgWallpaperSource = wp;
+            _bgCamX = camera.Center.X; _bgCamY = camera.Center.Y; _bgCamZoom = camera.Zoom;
+            _bgBackground = _theme.Background; _bgUseWallpaper = _theme.UseWallpaper;
+            _bgShowDots = _theme.ShowDots; _bgBlur = _theme.BlurAmount;
+            _bgTintColor = _theme.TintColor; _bgTintStrength = _theme.TintStrength;
+            _bgDot = _theme.Dot; _bgDotSize = _theme.DotSize; _bgDotSpacing = _theme.DotSpacing;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            SafeDispose(_bgCache);
+            _bgCache = null;
+            _bgHasState = false;
+            _bgCacheW = _bgCacheH = 0;
+            try { _d2d.Target = _target; } catch { }
+            Core.Log.Ex("BackgroundCache", ex);
+            return false;
+        }
+    }
+
     /// <summary>True for animated/live wallpaper captures; those are not cached as a still.</summary>
     public bool WallpaperIsLive { get; set; }
+
+    /// <summary>Frees transient full-screen caches while the overlay is hidden; they are rebuilt
+    /// lazily on the next open instead of staying resident in a tray-only app.</summary>
+    public void OnOverlayHidden()
+    {
+        SafeDispose(_wallpaperCache);
+        _wallpaperCache = null;
+        _wallpaperCacheSource = null;
+        _wallpaperCacheBlur = -1f;
+        _wallpaperCacheW = _wallpaperCacheH = 0;
+        SafeDispose(_bgCache);
+        _bgCache = null;
+        _bgCacheW = _bgCacheH = 0;
+        _bgHasState = false;
+        _bgWallpaperSource = null;
+        foreach (var b in _bitmapBrushes.Values) SafeDispose(b);
+        _bitmapBrushes.Clear();
+        SafeDispose(_toolGrab);
+        _toolGrab = null;
+        _toolGrabW = _toolGrabH = 0;
+        _hoverAnimating = false;
+    }
 
     /// <summary>True while hover-spring animations still need smooth frames.</summary>
     public bool HasActiveAnimations => _hoverAnimating;

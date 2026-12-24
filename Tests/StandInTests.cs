@@ -141,6 +141,21 @@ public class StandInTests : IDisposable
     }
 
     [Fact]
+    public void Store_LoadFallsBackToBackupWhenLiveFileIsMissing()
+    {
+        string file = PathOf("recover.json");
+        StandInStore.Save(new List<StandIn> { new() { Id = "old", Title = "Old" } }, file);
+        StandInStore.Save(new List<StandIn> { new() { Id = "new", Title = "New" } }, file);
+        File.Delete(file);
+
+        List<StandIn> loaded = StandInStore.Load(file);
+
+        StandIn s = Assert.Single(loaded);
+        Assert.Equal("old", s.Id);
+        Assert.Equal("Old", s.Title);
+    }
+
+    [Fact]
     public void Store_LoadCorruptOrNonListJson_ReturnsEmpty()
     {
         string corrupt = PathOf("corrupt.json");

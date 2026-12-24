@@ -285,11 +285,12 @@ internal static class UpdateChecker
     }
 
     /// <summary>
-    /// Unique destination in %TEMP% for a downloaded update. A fresh random name per download
-    /// keeps a same-user process from pre-creating or swapping the file at a predictable path.
+    /// Unique destination in the admin-only update directory for a downloaded update. A fresh
+    /// random name per download keeps a same-user process from pre-creating or swapping the file
+    /// at a predictable path, and the protected directory prevents standard users from writing.
     /// </summary>
     public static string NewUpdateDownloadPath() =>
-        Path.Combine(Path.GetTempPath(), $"{UpdateTempPrefix}{Guid.NewGuid():N}.exe");
+        UpdateSecurity.NewPayloadPath(UpdateTempPrefix);
 
     /// <summary>
     /// True for update payload artifacts (<c>LaptopedWM-update-&lt;x&gt;.exe</c>), false for
@@ -314,6 +315,9 @@ internal static class UpdateChecker
         if (info == null) throw new ArgumentNullException(nameof(info));
         if (string.IsNullOrWhiteSpace(destinationPath)) throw new ArgumentException("Destination path is required.", nameof(destinationPath));
         string fullDest = Path.GetFullPath(destinationPath);
+        if (!UpdateSecurity.IsPathInUpdateRoot(fullDest))
+            throw new InvalidOperationException(
+                "Refusing to download an update outside the admin-only update directory.");
         string? destDir = Path.GetDirectoryName(fullDest);
         if (!string.IsNullOrEmpty(destDir)) Directory.CreateDirectory(destDir);
 
@@ -408,16 +412,35 @@ internal static class UpdateChecker
     }
 
     /// <summary>
-    /// Best-effort removal of old helper copies in %TEMP%. The currently running helper exe is
-    /// locked by Windows, so deletion of it simply fails and is ignored.
+    /// Best-effort removal of old update payloads/markers from the admin-only update directory and
+    /// legacy helper copies in %TEMP% (from versions before v1.9.4). The currently running helper
+    /// exe is locked by Windows, so deletion of it simply fails and is ignored.
     /// </summary>
     internal static void CleanupStaleUpdateFiles(TimeSpan? minAge = null)
     {
+        TimeSpan age = minAge ?? TimeSpan.FromHours(1);
+        DateTime cutoff = DateTime.UtcNow - age;
+        try
+        {
+            string root = UpdateSecurity.UpdateRoot;
+            if (Directory.Exists(root))
+            {
+                foreach (string file in Directory.EnumerateFiles(root, UpdateTempPrefix + "*"))
+                {
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(file) > cutoff) continue;
+                        File.Delete(file);
+                    }
+                    catch (Exception ex) { Log.Ex("UpdateChecker.CleanupStaleUpdateFiles", ex); }
+                }
+            }
+        }
+        catch (Exception ex) { Log.Ex("UpdateChecker.CleanupStaleUpdateFiles", ex); }
+
         try
         {
             string temp = Path.GetTempPath();
-            TimeSpan age = minAge ?? TimeSpan.FromHours(1);
-            DateTime cutoff = DateTime.UtcNow - age;
             foreach (string file in Directory.EnumerateFiles(temp, UpdateTempPrefix + "*"))
             {
                 if (!IsUpdateDownloadFileName(file)) continue;
