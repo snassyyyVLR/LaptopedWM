@@ -53,6 +53,10 @@ internal sealed class Renderer : IDisposable
     private readonly Dictionary<string, ID2D1Bitmap> _pinImages = new();
     private readonly Dictionary<string, ID2D1Bitmap?> _pathIcons = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, IDWriteTextFormat> _widgetFormats = new();
+    // Tile previews are sampled directly through a rounded rect + bitmap brush instead of a
+    // D2D layer (no offscreen allocation per tile per frame); brushes are reused per bitmap.
+    private readonly Dictionary<ID2D1Bitmap, ID2D1BitmapBrush> _bitmapBrushes =
+        new(ReferenceEqualityComparer.Instance);
 
     // Cached label layouts (workspace/desktop/battery) and rounded-rect clip geometries.
     // Both are bounded: overflowing clears the cache instead of growing without limit.
@@ -475,6 +479,7 @@ internal sealed class Renderer : IDisposable
 
         StepHoverSprings(items, hoverIndex, commitFade, dt);
         if (draw != null) StepButtonSprings(draw, dt);
+        if (_theme.UseWallpaper && wallpaper != null) EnsureWallpaperCache(wallpaper);
 
         try
         {
@@ -665,8 +670,14 @@ internal sealed class Renderer : IDisposable
         _pinImages.Clear();
         foreach (var b in _pathIcons.Values) SafeDispose(b);
         _pathIcons.Clear();
+        foreach (var b in _bitmapBrushes.Values) SafeDispose(b);
+        _bitmapBrushes.Clear();
 
         SafeDispose(_blur); _blur = null;
+        SafeDispose(_wallpaperCache); _wallpaperCache = null;
+        _wallpaperCacheSource = null;
+        _wallpaperCacheBlur = -1f;
+        _wallpaperCacheW = _wallpaperCacheH = 0;
         SafeDispose(_toolGrab); _toolGrab = null;
         _toolGrabW = _toolGrabH = 0;
         SafeDispose(_roundStroke); _roundStroke = null;
@@ -754,6 +765,68 @@ internal sealed class Renderer : IDisposable
     }
 
     private bool _wpBlurBroken;
+    private ID2D1Bitmap1? _wallpaperCache;
+    private ID2D1Bitmap? _wallpaperCacheSource;
+    private float _wallpaperCacheBlur = -1f;
+    private int _wallpaperCacheW, _wallpaperCacheH;
+    private bool _hoverAnimating;
+
+    /// <summary>True for animated/live wallpaper captures; those are not cached as a still.</summary>
+    public bool WallpaperIsLive { get; set; }
+
+    /// <summary>True while hover-spring animations still need smooth frames.</summary>
+    public bool HasActiveAnimations => _hoverAnimating;
+
+    private void EnsureWallpaperCache(ID2D1Bitmap? wallpaper)
+    {
+        if (wallpaper == null || _theme.BlurAmount <= 0 || WallpaperIsLive || _wpBlurBroken) return;
+        if (_wallpaperCache != null && ReferenceEquals(_wallpaperCacheSource, wallpaper) &&
+            MathF.Abs(_wallpaperCacheBlur - _theme.BlurAmount) < 0.01f &&
+            _wallpaperCacheW == _width && _wallpaperCacheH == _height)
+            return;
+        try
+        {
+            var size = wallpaper.Size;
+            if (size.Width < 1 || size.Height < 1) return;
+            if (_wallpaperCache == null || _wallpaperCacheW != _width || _wallpaperCacheH != _height)
+            {
+                SafeDispose(_wallpaperCache);
+                var props = new BitmapProperties1(
+                    new PixelFormat(Format.B8G8R8A8_UNorm, DcAlphaMode.Premultiplied), 96f, 96f, BitmapOptions.Target);
+                _wallpaperCache = _d2d.CreateBitmap(new SizeI(_width, _height), IntPtr.Zero, 0, props);
+                _wallpaperCacheW = _width;
+                _wallpaperCacheH = _height;
+            }
+            _blur ??= new Vortice.Direct2D1.Effects.GaussianBlur(_d2d);
+            _blur.SetInput(0, wallpaper, true);
+            _blur.StandardDeviation = _theme.BlurAmount;
+
+            float scale = MathF.Max(_width / size.Width, _height / size.Height);
+            float ox = (_width - size.Width * scale) * 0.5f;
+            float oy = (_height - size.Height * scale) * 0.5f;
+
+            _d2d.Target = _wallpaperCache;
+            _d2d.BeginDraw();
+            _d2d.Clear(new Color4(0f, 0f, 0f, 1f));
+            _d2d.Transform = Matrix3x2.CreateScale(scale) * Matrix3x2.CreateTranslation(ox, oy);
+            _d2d.DrawImage(_blur);
+            _d2d.Transform = Matrix3x2.Identity;
+            _d2d.EndDraw();
+            _d2d.Target = _target;
+            _wallpaperCacheSource = wallpaper;
+            _wallpaperCacheBlur = _theme.BlurAmount;
+        }
+        catch (Exception ex)
+        {
+            _wpBlurBroken = true;
+            SafeDispose(_wallpaperCache);
+            _wallpaperCache = null;
+            _wallpaperCacheSource = null;
+            _wallpaperCacheW = _wallpaperCacheH = 0;
+            try { _d2d.Target = _target; } catch { }
+            Core.Log.Ex("WallpaperBlurCache", ex);
+        }
+    }
 
     private void DrawWallpaper(ID2D1Bitmap wallpaper)
     {
@@ -765,23 +838,37 @@ internal sealed class Renderer : IDisposable
         float oy = (_height - size.Height * scale) * 0.5f;
         var dest = new Rect(ox, oy, size.Width * scale, size.Height * scale);
 
-        // Sharp base so the wallpaper always shows, then the blurred version on top when enabled
-        // and the effect works (falls back to the sharp image if the blur ever throws).
-        ((ID2D1RenderTarget)_d2d).DrawBitmap(wallpaper, dest, 1f, BitmapInterpolationMode.Linear,
-            new Rect(0, 0, size.Width, size.Height));
-
-        if (_theme.BlurAmount > 0 && !_wpBlurBroken)
+        bool useCache = _wallpaperCache != null && !WallpaperIsLive && _theme.BlurAmount > 0 &&
+            !_wpBlurBroken && ReferenceEquals(_wallpaperCacheSource, wallpaper);
+        if (useCache)
         {
-            try
+            // The blurred still was rendered once (EnsureWallpaperCache); draw it 1:1 so a static
+            // backdrop costs one bitmap blit instead of a full-screen Gaussian blur every frame.
+            _d2d.Transform = Matrix3x2.Identity;
+            ((ID2D1RenderTarget)_d2d).DrawBitmap(_wallpaperCache!,
+                new Rect(0, 0, _width, _height), 1f, BitmapInterpolationMode.Linear,
+                new Rect(0, 0, _width, _height));
+        }
+        else
+        {
+            // Sharp base so the wallpaper always shows, then the blurred version on top when enabled
+            // and the effect works (falls back to the sharp image if the blur ever throws).
+            ((ID2D1RenderTarget)_d2d).DrawBitmap(wallpaper, dest, 1f, BitmapInterpolationMode.Linear,
+                new Rect(0, 0, size.Width, size.Height));
+
+            if (_theme.BlurAmount > 0 && !_wpBlurBroken)
             {
-                _blur ??= new Vortice.Direct2D1.Effects.GaussianBlur(_d2d);
-                _blur.SetInput(0, wallpaper, true);
-                _blur.StandardDeviation = _theme.BlurAmount;
-                _d2d.Transform = Matrix3x2.CreateScale(scale) * Matrix3x2.CreateTranslation(ox, oy);
-                _d2d.DrawImage(_blur);
-                _d2d.Transform = Matrix3x2.Identity;
+                try
+                {
+                    _blur ??= new Vortice.Direct2D1.Effects.GaussianBlur(_d2d);
+                    _blur.SetInput(0, wallpaper, true);
+                    _blur.StandardDeviation = _theme.BlurAmount;
+                    _d2d.Transform = Matrix3x2.CreateScale(scale) * Matrix3x2.CreateTranslation(ox, oy);
+                    _d2d.DrawImage(_blur);
+                    _d2d.Transform = Matrix3x2.Identity;
+                }
+                catch (Exception ex) { _wpBlurBroken = true; Core.Log.Ex("WallpaperBlur", ex); }
             }
-            catch (Exception ex) { _wpBlurBroken = true; Core.Log.Ex("WallpaperBlur", ex); }
         }
 
         if (_theme.TintStrength > 0)
@@ -1178,6 +1265,7 @@ internal sealed class Renderer : IDisposable
         dt = Math.Clamp(dt, 0f, 0.05f);
         float hoverScale = 1f + _theme.HoverLift / 1000f;
         const float stiffness = 320f, damping = 17f;
+        _hoverAnimating = false;
 
         _liveSpringKeys.Clear();
         for (int i = 0; i < items.Count; i++)
@@ -1190,6 +1278,7 @@ internal sealed class Renderer : IDisposable
             s.X += s.Y * dt;
             _hoverSprings[key] = s;
             _lifts[i] = 1f + (hoverScale - 1f) * s.X;
+            if (MathF.Abs(s.X - target) > 0.0015f || MathF.Abs(s.Y) > 0.01f) _hoverAnimating = true;
         }
 
         if (_hoverSprings.Count > items.Count + 16)
@@ -2262,9 +2351,22 @@ internal sealed class Renderer : IDisposable
         return ratio > 0.75f && ratio < 1.34f;
     }
 
+    private ID2D1BitmapBrush GetBitmapBrush(ID2D1Bitmap bmp)
+    {
+        if (_bitmapBrushes.TryGetValue(bmp, out var cached)) return cached;
+        if (_bitmapBrushes.Count >= 128)
+        {
+            foreach (var b in _bitmapBrushes.Values) SafeDispose(b);
+            _bitmapBrushes.Clear();
+        }
+        var props = new BitmapBrushProperties1(ExtendMode.Clamp, ExtendMode.Clamp, Vortice.Direct2D1.InterpolationMode.Linear);
+        ID2D1BitmapBrush created = _d2d.CreateBitmapBrush(bmp, props, null);
+        _bitmapBrushes[bmp] = created;
+        return created;
+    }
+
     private void DrawTileBitmap(ID2D1Bitmap bmp, Rect rect, RoundedRectangle rounded, float alpha)
     {
-
         var size = bmp.Size;
         float ta = rect.Width / MathF.Max(1f, rect.Height);
         float ba = size.Width / MathF.Max(1f, size.Height);
@@ -2280,19 +2382,27 @@ internal sealed class Renderer : IDisposable
             return;
         }
 
-        ID2D1RoundedRectangleGeometry geo = GetRoundGeo(rect, rounded.RadiusX, rounded.RadiusY);
-        _d2d.PushLayer(new LayerParameters1
+        // Fill the rounded-rect geometry with a bitmap brush instead of PushLayer/GeometricMask:
+        // a layer allocates a full-size intermediate surface per tile every frame; the brush
+        // samples the captured texture directly and keeps the same rounded corners.
+        Matrix3x2 oldTransform = _d2d.Transform;
+        try
         {
-            ContentBounds = rect,
-            GeometricMask = geo,
-            Opacity = 1f,
-            MaskAntialiasMode = AntialiasMode.PerPrimitive,
-            MaskTransform = Matrix3x2.CreateTranslation(rect.X, rect.Y),
-            LayerOptions = LayerOptions1.None,
-        }, null!);
-
-        ((ID2D1RenderTarget)_d2d).DrawBitmap(bmp, rect, alpha, BitmapInterpolationMode.Linear, src);
-        _d2d.PopLayer();
+            _d2d.Transform = Matrix3x2.CreateTranslation(rect.X, rect.Y) * oldTransform;
+            ID2D1BitmapBrush brush = GetBitmapBrush(bmp);
+            float sx = rect.Width / MathF.Max(1f, src.Width);
+            float sy = rect.Height / MathF.Max(1f, src.Height);
+            brush.Transform = Matrix3x2.CreateTranslation(-src.X, -src.Y) *
+                Matrix3x2.CreateScale(sx, sy);
+            brush.Opacity = alpha;
+            ID2D1RoundedRectangleGeometry geo = GetRoundGeo(rect, rounded.RadiusX, rounded.RadiusY);
+            _d2d.FillGeometry(geo, brush);
+            brush.Opacity = 1f;
+        }
+        finally
+        {
+            _d2d.Transform = oldTransform;
+        }
     }
 
     private void DrawTile(WindowItem it, bool highlight, float zoom, ID2D1Bitmap? content,

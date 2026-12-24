@@ -114,6 +114,9 @@ internal static class WindowScanner
 
     public static string AppKeyForWindow(IntPtr hwnd) => $"{ProcessNameOf(hwnd)}|{GetClass(hwnd)}";
 
+    /// <summary>Executable name without directory or ".exe" (e.g. "chrome", "vlc").</summary>
+    public static string ProcessNameForWindow(IntPtr hwnd) => ProcessNameOf(hwnd);
+
     public static int ProcessIdOf(IntPtr hwnd)
     {
         try

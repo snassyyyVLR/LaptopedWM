@@ -39,6 +39,9 @@ internal sealed class WindowCapture : IDisposable
     private bool _goodIsScaled;
 
     private bool _hasPending, _hasGood, _probePending, _pendingBlack;
+    private int _probeBudget;
+    private int _targetIntervalMs = 33;
+    private ID2D1Bitmap? _pendingBitmap;
     private bool _disposed;
     // Written by the WinRT Closed callback (capture thread) and read on the UI thread.
     private volatile bool _closed;
@@ -75,6 +78,22 @@ internal sealed class WindowCapture : IDisposable
         ReleaseGood();
         _hasGood = false;
         _contentStart = 0;
+    }
+
+    /// <summary>Asks Windows.Graphics.Capture for at most this many frames per second. The
+    /// compositor otherwise produces frames at the window's display rate and we drop most of
+    /// them; throttling at the source cuts capture GPU/CPU work for every live window.</summary>
+    public void SetTargetFps(int fps)
+    {
+        int ms = Math.Clamp((int)Math.Round(1000.0 / Math.Max(1, fps)), 16, 1000);
+        if (_targetIntervalMs == ms) return;
+        _targetIntervalMs = ms;
+        try
+        {
+            if (_session != null)
+                _session.MinUpdateInterval = TimeSpan.FromMilliseconds(_targetIntervalMs);
+        }
+        catch { }
     }
 
     public bool IsClosed => _closed;
@@ -152,6 +171,8 @@ internal sealed class WindowCapture : IDisposable
 
         try { _session.IsBorderRequired = false; } catch { BorderRemovable = false; }
         try { _session.IsCursorCaptureEnabled = false; } catch { }
+        try { _session.MinUpdateInterval = TimeSpan.FromMilliseconds(_targetIntervalMs); } catch { }
+        _probeBudget = 3;
 
         _session.StartCapture();
 
@@ -186,11 +207,14 @@ internal sealed class WindowCapture : IDisposable
         // textures/frame pool while hidden so background VRAM/CPU stays low.
         _pending?.Dispose();
         _pending = null;
+        _pendingBitmap?.Dispose();
+        _pendingBitmap = null;
         _probe?.Dispose();
         _probe = null;
         _hasPending = false;
         _probePending = false;
         _pendingBlack = false;
+        _probeBudget = 0;
     }
 
     public void Resume()
@@ -217,17 +241,20 @@ internal sealed class WindowCapture : IDisposable
         try { StartSession(); } catch (Exception ex) { Core.Log.Ex("Refresh capture", ex); }
     }
 
-    public void Update()
+    /// <summary>Polls the capture session. Returns true when the exposed preview texture changed
+    /// (so the overlay knows it must redraw); a static window returns false after its first frame.</summary>
+    public bool Update()
     {
-        if (_disposed || _paused || _pool == null) return;
+        if (_disposed || _paused || _pool == null) return false;
 
+        bool changed = false;
         if (_probePending)
         {
             _pendingBlack = ReadProbeBlack();
             _probePending = false;
         }
 
-        if (NativeMethods.IsIconic(Hwnd) || NativeMethods.IsWindowCloaked(Hwnd)) return;
+        if (NativeMethods.IsIconic(Hwnd) || NativeMethods.IsWindowCloaked(Hwnd)) return false;
 
         if (_hasPending && _pending != null && _good == null)
         {
@@ -238,20 +265,7 @@ internal sealed class WindowCapture : IDisposable
             EnsureGood((int)pd.Width, (int)pd.Height, pd.Format);
         }
 
-        if (_hasPending && _pending != null && _good != null && !_pendingBlack)
-        {
-            if (_goodIsScaled)
-                BlitScaled();
-            else
-                _ctx.CopyResource(_good, _pending);
-            if (!_hasGood) _contentStart = Stopwatch.GetTimestamp();
-            _hasGood = true;
-            _emptyUpdates = 0;
-        }
-        else if (_hasPending && _pendingBlack && !_hasGood)
-        {
-            _emptyUpdates++;
-        }
+        changed |= ConsumePending();
 
         Direct3D11CaptureFrame? latest = null;
         while (true)
@@ -264,14 +278,12 @@ internal sealed class WindowCapture : IDisposable
         }
         if (latest == null)
         {
-
             if (!_hasGood) _emptyUpdates++;
-            return;
+            return changed;
         }
 
         using (latest)
         {
-
             SizeInt32 content = latest.ContentSize;
             IntPtr texPtr = CaptureInterop.GetTexturePointer(latest.Surface);
             using var src = new ID3D11Texture2D(texPtr);
@@ -285,7 +297,20 @@ internal sealed class WindowCapture : IDisposable
                 var box = new Vortice.Mathematics.Box(0, 0, 0, cw, ch, 1);
                 _ctx.CopySubresourceRegion(_pending!, 0, 0, 0, 0, src, 0, box);
                 _hasPending = true;
-                IssueProbe(cw, ch);
+                // The black-frame probe does a staging Map/Unmap (GPU sync); only probe the
+                // first few frames of each capture session, not every delivered frame.
+                if (_probeBudget > 0 && _probe != null)
+                {
+                    _pendingBlack = false;
+                    IssueProbe(cw, ch);
+                    _probeBudget--;
+                }
+                else
+                {
+                    _pendingBlack = false;
+                    _probePending = false;
+                    changed |= ConsumePending();
+                }
             }
 
             if (content.Width > 0 && content.Height > 0 &&
@@ -295,6 +320,27 @@ internal sealed class WindowCapture : IDisposable
                 _pool.Recreate(_rtDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, content);
             }
         }
+        return changed;
+    }
+
+    private bool ConsumePending()
+    {
+        if (!_hasPending || _pending == null || _good == null) return false;
+        if (_pendingBlack)
+        {
+            _hasPending = false;
+            if (!_hasGood) _emptyUpdates++;
+            return false;
+        }
+        if (_goodIsScaled)
+            BlitScaled();
+        else
+            _ctx.CopyResource(_good, _pending);
+        if (!_hasGood) _contentStart = Stopwatch.GetTimestamp();
+        _hasGood = true;
+        _hasPending = false;
+        _emptyUpdates = 0;
+        return true;
     }
 
     private void IssueProbe(int cw, int ch)
@@ -356,6 +402,8 @@ internal sealed class WindowCapture : IDisposable
             _pending.Description.Format != format)
         {
             _pending?.Dispose();
+            _pendingBitmap?.Dispose();
+            _pendingBitmap = null;
             _pending = _d3d.CreateTexture2D(desc);
             _hasPending = false;
             _probePending = false;
@@ -468,10 +516,14 @@ internal sealed class WindowCapture : IDisposable
         if (_pending == null || _good == null || _goodTargetBitmap == null)
             throw new InvalidOperationException("Scaled preview blit requires pending, good and target textures.");
 
-        using var srcSurface = _pending.QueryInterface<IDXGISurface>();
-        var srcProps = new BitmapProperties1(
-            new PixelFormat(Format.B8G8R8A8_UNorm, AlphaMode.Ignore), 96f, 96f, BitmapOptions.None);
-        using var srcBitmap = _d2d.CreateBitmapFromDxgiSurface(srcSurface, srcProps);
+        if (_pendingBitmap == null)
+        {
+            using var srcSurface = _pending.QueryInterface<IDXGISurface>();
+            var srcProps = new BitmapProperties1(
+                new PixelFormat(Format.B8G8R8A8_UNorm, AlphaMode.Ignore), 96f, 96f, BitmapOptions.None);
+            _pendingBitmap = _d2d.CreateBitmapFromDxgiSurface(srcSurface, srcProps);
+        }
+        ID2D1Bitmap srcBitmap = _pendingBitmap;
 
         var gd = _good.Description;
         var pd = _pending.Description;
@@ -547,6 +599,7 @@ internal sealed class WindowCapture : IDisposable
         _goodBitmap?.Dispose(); _goodBitmap = null;
         _goodTargetBitmap?.Dispose(); _goodTargetBitmap = null;
         _pending?.Dispose(); _pending = null;
+        _pendingBitmap?.Dispose(); _pendingBitmap = null;
         _good?.Dispose(); _good = null;
         _probe?.Dispose(); _probe = null;
         _hasPending = false;

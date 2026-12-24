@@ -615,4 +615,49 @@ public class CoreLogicTests
         Assert.Equal(0x41, original.GetShortcut("overview").Key);
         Assert.False(original.Shortcuts.ContainsKey("custom"));
     }
+
+    [Fact]
+    public void Theme_FullRateAppsMatchCaseInsensitivelyAndCloneCopiesList()
+    {
+        var t = new Theme { FullRatePreviewApps = new List<string> { "vlc", "mpv" } };
+
+        Assert.True(t.IsFullRateApp("VLC"));
+        Assert.True(t.IsFullRateApp("Mpv"));
+        Assert.False(t.IsFullRateApp("explorer"));
+        Assert.False(t.IsFullRateApp(null));
+
+        Theme clone = t.Clone();
+        Assert.NotSame(t.FullRatePreviewApps, clone.FullRatePreviewApps);
+        clone.FullRatePreviewApps.Add("chrome");
+        Assert.DoesNotContain("chrome", t.FullRatePreviewApps);
+    }
+
+    [Fact]
+    public void Theme_NormalizeFullRateAppsStripsPathsExeAndDuplicates()
+    {
+        var t = new Theme
+        {
+            FullRatePreviewApps = new List<string>
+            {
+                @"C:\Program Files\VideoLAN\VLC\vlc.exe", "VLC", " mpv.EXE ", "", "  ", "?", "chrome",
+            },
+        };
+
+        t.NormalizeFullRateApps();
+
+        Assert.Equal(new[] { "vlc", "mpv", "chrome" }, t.FullRatePreviewApps);
+        Assert.False(t.PauseFullscreenCaptures == false);
+        Assert.True(t.IsFullRateApp("vlc"));
+    }
+
+    [Fact]
+    public void Theme_FullRatePauseDefaultsToEnabledAndClonesValue()
+    {
+        var t = new Theme();
+        Assert.True(t.PauseFullscreenCaptures);
+        Assert.Empty(t.FullRatePreviewApps);
+
+        t.PauseFullscreenCaptures = false;
+        Assert.False(t.Clone().PauseFullscreenCaptures);
+    }
 }

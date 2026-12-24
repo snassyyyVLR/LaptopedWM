@@ -72,6 +72,34 @@ internal sealed class Theme
     public bool BatterySaver { get; set; } = false;
     public bool BatterySaverAuto { get; set; } = true;
 
+    // Fullscreen capture pause: when the overlay opens over a monitor-covering app (fullscreen
+    // game/video), live captures are paused for that overlay session. These apps keep live
+    // previews at 60 fps and full resolution instead, and never trigger the pause themselves.
+    public bool PauseFullscreenCaptures { get; set; } = true;
+    public List<string> FullRatePreviewApps { get; set; } = new();
+
+    public bool IsFullRateApp(string? processName)
+    {
+        if (string.IsNullOrEmpty(processName) || FullRatePreviewApps == null) return false;
+        foreach (var app in FullRatePreviewApps)
+            if (string.Equals(app, processName, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    /// <summary>Normalizes process names from theme.json (".exe" suffixes, paths, duplicates).</summary>
+    public void NormalizeFullRateApps()
+    {
+        FullRatePreviewApps ??= new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var cleaned = new List<string>();
+        foreach (var raw in FullRatePreviewApps)
+        {
+            string name = WindowScanner.NormalizeProcessName(raw).ToLowerInvariant();
+            if (name != "?" && seen.Add(name)) cleaned.Add(name);
+        }
+        FullRatePreviewApps = cleaned;
+    }
+
     public bool UseWallpaper { get; set; } = false;
     public bool ShowDesktopIcons { get; set; } = false;
     public int BlurAmount { get; set; } = 8;
@@ -192,6 +220,8 @@ internal sealed class Theme
         PreviewDownscalePercent = PreviewDownscalePercent,
         BatterySaver = BatterySaver,
         BatterySaverAuto = BatterySaverAuto,
+        PauseFullscreenCaptures = PauseFullscreenCaptures,
+        FullRatePreviewApps = new List<string>(FullRatePreviewApps ?? new List<string>()),
         UseWallpaper = UseWallpaper,
         ShowDesktopIcons = ShowDesktopIcons,
         BlurAmount = BlurAmount,

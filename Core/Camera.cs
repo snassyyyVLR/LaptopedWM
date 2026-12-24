@@ -29,6 +29,13 @@ internal sealed class Camera
 
     public bool IsAnimating => _tweening;
 
+    /// <summary>True while the displayed camera differs meaningfully from its target (tween,
+    /// flick coast, or remaining exponential settle) — used to keep 60 fps until motion ends.</summary>
+    public bool IsSettling =>
+        _tweening || _panVel.LengthSquared() > 0.01f ||
+        (Center - _targetCenter).LengthSquared() * Zoom * Zoom > 0.0025f ||
+        MathF.Abs(Zoom - _targetZoom) > 0.0005f;
+
     public void SnapTo(Vector2 center, float zoom)
     {
         _tweening = false;

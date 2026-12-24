@@ -16,6 +16,7 @@ internal static class ThemeStore
             {
                 var theme = JsonSerializer.Deserialize<Theme>(File.ReadAllText(FilePath)) ?? new Theme();
                 theme.EnsureShortcuts();
+                theme.NormalizeFullRateApps();
                 return theme;
             }
         }

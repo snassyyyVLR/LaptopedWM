@@ -35,6 +35,8 @@ internal sealed partial class OverlayForm : Form
     private const int DragThreshold = 6;
 
     private bool _open;
+    private bool _renderDirty = true;
+    private long _lastRenderTicks;
     private float _safeTopPx, _safeBottomPx;
     private bool _zoomPreviewFullRes;
     private int _tutorialStep;
@@ -190,8 +192,10 @@ internal sealed partial class OverlayForm : Form
         // The window that just became foreground (including after a virtual-desktop switch) is
         // visible and rendering right now. Captures are paused while hidden, so refresh its
         // per-desktop snapshot while we can; Chromium apps often stop drawing when occluded.
-        // Fullscreen games/exclusive apps are skipped so the snapshot helper does not disturb them.
-        bool fullscreenApp = IsFullscreenAppWindow(root);
+        // Fullscreen games/exclusive apps are skipped so the snapshot helper does not disturb them,
+        // unless the app is a full-rate exception or fullscreen pause is disabled.
+        bool fullscreenApp = AppTheme.PauseFullscreenCaptures && IsFullscreenAppWindow(root) &&
+            !IsFullRateWindow(root);
         if (fullscreenApp)
         {
             _focusTimer.Stop();
@@ -598,6 +602,7 @@ internal sealed partial class OverlayForm : Form
                 if (_renderer == null || !_open || _captures != null || !CaptureManager.IsSupported) return;
                 _captures = new CaptureManager(_renderer.D3DDevice, _renderer.D3DContext, _renderer.D2D);
                 _captures.Sync(_allWindows);
+                _captures.SetFullRateWindows(_fullRateHwnds);
                 ApplyPreviewScale();
                 SyncWallpaper();
                 if (_pauseCapturesForFullscreen) _captures.PauseAll();
@@ -621,6 +626,22 @@ internal sealed partial class OverlayForm : Form
     private float _warmup;
     private HashSet<IntPtr> _lastScanHwnds = new();
     private bool _pauseCapturesForFullscreen;
+    private readonly HashSet<IntPtr> _fullRateHwnds = new();
+
+    /// <summary>True when the window's app is in the full-rate preview exceptions list.</summary>
+    private static bool IsFullRateWindow(IntPtr hwnd) =>
+        hwnd != IntPtr.Zero && AppTheme.IsFullRateApp(WindowScanner.ProcessNameForWindow(hwnd));
+
+    /// <summary>Recomputes which captured windows belong to full-rate apps and applies the
+    /// 60 fps / full-resolution override to the capture manager.</summary>
+    private void RefreshFullRateWindows()
+    {
+        _fullRateHwnds.Clear();
+        if (AppTheme.FullRatePreviewApps.Count > 0)
+            foreach (var it in _allWindows)
+                if (IsFullRateWindow(it.Hwnd)) _fullRateHwnds.Add(it.Hwnd);
+        _captures?.SetFullRateWindows(_fullRateHwnds);
+    }
 
     private List<WindowItem> _allWindows = new();
 
@@ -681,6 +702,7 @@ internal sealed partial class OverlayForm : Form
         if (otherItems.Count > 0) _items.AddRange(otherItems);
 
         SyncWorkspaces();
+        RefreshFullRateWindows();
     }
 
     private List<WindowItem> BuildOtherDesktopItems(List<WindowItem> otherRaw)
@@ -1922,6 +1944,7 @@ internal sealed partial class OverlayForm : Form
         _captures?.Sync(_allWindows);
         RefreshBookmarkCards();
         ApplyPreviewScale();
+        _renderDirty = true;
     }
 
     /// <summary>
@@ -2011,6 +2034,8 @@ internal sealed partial class OverlayForm : Form
         RefreshVisiblePins();
         RefreshVisibleStandIns();
         RefreshVisibleWidgets();
+        _renderDirty = true;
+        _lastRenderTicks = 0;
 
         _camera.Viewport = new Vector2(ClientSize.Width, ClientSize.Height);
         bool zoomedOut = false;
@@ -2065,6 +2090,7 @@ internal sealed partial class OverlayForm : Form
         {
             _captures ??= new CaptureManager(_renderer.D3DDevice, _renderer.D3DContext, _renderer.D2D);
             _captures.Sync(_allWindows);
+            _captures.SetFullRateWindows(_fullRateHwnds);
             ApplyPreviewScale();
             SyncWallpaper();
             if (_pauseCapturesForFullscreen)
@@ -2430,10 +2456,12 @@ internal sealed partial class OverlayForm : Form
         {
             _renderer?.ApplyTheme(AppTheme); ApplyTunables(); SyncWallpaper(true);
             ApplyHotkeys();
+            RefreshFullRateWindows();
             ApplyPreviewScale();
             RefreshVisibleWidgets();
             ApplySystemTouchpadTakeover();
             if (!AppTheme.ShowPaintButton) { _draw.Active = false; _drawing = null; }
+            _renderDirty = true;
         };
         _settings.RearrangeRequested += RearrangeAll;
         _settings.FormClosed += (_, _) => _settings = null;
@@ -2549,7 +2577,9 @@ internal sealed partial class OverlayForm : Form
             IntPtr fgRoot = fg != IntPtr.Zero ? NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT) : IntPtr.Zero;
             _spawnOpen = fgRoot == IntPtr.Zero ||
                 !_items.Any(it => it.Hwnd == fgRoot || it.StackHwnds.Contains(fgRoot));
-            _pauseCapturesForFullscreen = IsFullscreenAppWindow(fgRoot != IntPtr.Zero ? fgRoot : fg);
+            IntPtr fgWin = fgRoot != IntPtr.Zero ? fgRoot : fg;
+            _pauseCapturesForFullscreen = AppTheme.PauseFullscreenCaptures &&
+                IsFullscreenAppWindow(fgWin) && !IsFullRateWindow(fgWin);
 
             _quickIndex = (shift && _items.Count > 1) ? _items.Count - 1 : 0;
             ShowCanvas();
@@ -2942,6 +2972,7 @@ internal sealed partial class OverlayForm : Form
             Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "LaptopedWM");
         string path = System.IO.Path.Combine(dir, $"LaptopedWM_{DateTime.Now:yyyyMMdd_HHmmss}.png");
         _renderer.RequestScreenshot(path);
+        _renderDirty = true;
         _tray.BalloonTipTitle = "Screenshot copied";
         _tray.BalloonTipText = "On the clipboard, and saved to " + path;
         _tray.ShowBalloonTip(2500);
@@ -3087,12 +3118,13 @@ internal sealed partial class OverlayForm : Form
         while (_open && !MessagePending())
         {
             long now = _clock.ElapsedTicks;
+            double frameMs = CurrentFrameIntervalMs();
             if (_lastFrameTicks != 0)
             {
                 double sinceMs = (now - _lastFrameTicks) * 1000.0 / Stopwatch.Frequency;
-                if (sinceMs < TargetFrameMs)
+                if (sinceMs < frameMs)
                 {
-                    int wait = (int)Math.Ceiling(TargetFrameMs - sinceMs);
+                    int wait = (int)Math.Ceiling(frameMs - sinceMs);
                     if (wait > 0) System.Threading.Thread.Sleep(Math.Min(wait, 16));
                     if (!_open || MessagePending()) break;
                 }
@@ -3101,6 +3133,23 @@ internal sealed partial class OverlayForm : Form
             Frame();
         }
         _lastFrameTicks = 0;
+    }
+
+    /// <summary>
+    /// 60 fps while the canvas is interacting/animating; 30 fps when idle (matching the live
+    /// preview update cadence) so a static overlay does not render twice per captured frame.
+    /// Input still wakes the message loop immediately; the next frame switches back to 60 fps.
+    /// </summary>
+    private double CurrentFrameIntervalMs()
+    {
+        if (_committing || _opening || _spawnFade < 1f || _tintFade < 1f || _camera.IsSettling ||
+            (_fullRateHwnds.Count > 0 && !_pauseCapturesForFullscreen) ||
+            _draw.Active || _connectMode ||
+            _mouseDown || _dragged || _tileDrag >= 0 || _tileResize >= 0 || _pinDrag >= 0 ||
+            _pinResizeDrag || _widgetDrag >= 0 || _widgetResizeDrag || _standInDrag >= 0 ||
+            _wsLabelDrag != null || (_renderer?.HasActiveAnimations ?? false))
+            return TargetFrameMs;
+        return 33.0;
     }
 
     private static bool MessagePending() =>
@@ -3230,24 +3279,41 @@ internal sealed partial class OverlayForm : Form
                 _renderer.BatterySaverActive = batterySaver;
                 _renderer.AlignmentGuideX = _alignGuideX;
                 _renderer.AlignmentGuideY = _alignGuideY;
+                _renderer.WallpaperIsLive = _captures?.WallpaperIsLive == true;
             }
-            bool capturesPaused = batterySaver || _pauseCapturesForFullscreen;
+            // Fullscreen games/exclusives pause captures completely; battery saver only lowers
+            // the live preview rate to 10 fps (it must not freeze previews on the last frame).
+            bool capturesPaused = _pauseCapturesForFullscreen;
             float captureFps = batterySaver ? 10f : 30f;
+            _captures?.SetCaptureFps(batterySaver ? 10 : 30);
+            bool captureChanged = false;
             if (_committing)
             {
 
             }
             else if (_camera.IsAnimating)
             {
-                if (_warmup > 0f && !capturesPaused) _captures?.UpdateStaggered(2);
+                // Full-rate apps keep streaming at 60 fps even while the camera moves.
+                if (!capturesPaused && _fullRateHwnds.Count > 0)
+                    captureChanged |= _captures?.UpdateFullRate() == true;
+                if (_warmup > 0f && !capturesPaused)
+                    captureChanged |= _captures?.UpdateStaggered(2) == true;
             }
-            else if (!capturesPaused && _captureT >= 1f / captureFps)
+            else if (!capturesPaused)
             {
-                // Live previews at 30 fps while the camera is idle: halves capture texture
-                // copies and GPU readback with no visible loss for static windows. Battery saver
-                // cuts this to 10 fps. Fullscreen games/exclusive apps pause live captures.
-                _captureT = 0f;
-                _captures?.Update();
+                // The loop runs at 60 fps while a full-rate app is on the canvas, so sample those
+                // captures every frame; everything else stays at 30 fps (10 in battery saver) at
+                // the capture source and is sampled on the slower cadence below.
+                if (_fullRateHwnds.Count > 0)
+                    captureChanged |= _captures?.UpdateFullRate() == true;
+                if (_captureT >= 1f / captureFps)
+                {
+                    // Live previews at 30 fps while the camera is idle: halves capture texture
+                    // copies and GPU readback with no visible loss for static windows. Battery
+                    // saver cuts this to 10 fps. Fullscreen games pause live captures.
+                    _captureT = 0f;
+                    captureChanged |= _captures?.Update() == true;
+                }
             }
             _camera.Step(dt);
             StepTouchpad(dt);
@@ -3277,6 +3343,20 @@ internal sealed partial class OverlayForm : Form
                 connFrom = _items[_connectFromIdx].WorldCenter;
                 connTo = _camera.ScreenToWorld(new Vector2(_lastMouse.X, _lastMouse.Y));
             }
+
+            // Render on demand: live preview changes and input/animations request frames, with
+            // a 250 ms fallback so clocks/media/minor state still refresh. A static overlay
+            // otherwise stops presenting entirely instead of redrawing 30 times a second.
+            double sinceRenderMs = _lastRenderTicks == 0 ? double.MaxValue :
+                (_clock.ElapsedTicks - _lastRenderTicks) * 1000.0 / Stopwatch.Frequency;
+            bool smooth = CurrentFrameIntervalMs() <= TargetFrameMs + 0.01;
+            bool renderNow = captureChanged || _renderDirty || smooth || sinceRenderMs >= 250.0;
+            if (!renderNow)
+            {
+                if (finalizeCommit) FinalizeCommit();
+                return;
+            }
+
             _renderer!.ShowCheatsheet = _showCheatsheet && !drilled;
             _renderer.ShowTutorial = _tutorialStep < TutorialStore.Done && !_showCheatsheet && !drilled;
             _renderer.TutorialStep = _tutorialStep;
@@ -3290,6 +3370,8 @@ internal sealed partial class OverlayForm : Form
                 drilled ? null : _workspaces, connFrom, connTo, _tintFade,
                 drilled ? null : _ghosts, drilled ? null : GetBookmarkCards(), _hoverBookmarkSlot,
                 drilled ? null : _visibleWidgets, drilled ? -1 : _hoverWidget, _media);
+            _lastRenderTicks = _clock.ElapsedTicks;
+            _renderDirty = false;
         }
         catch (Exception ex)
         {

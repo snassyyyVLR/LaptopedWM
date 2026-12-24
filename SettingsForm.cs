@@ -253,17 +253,22 @@ internal sealed class SettingsForm : Form, IMessageFilter
         Slider("Preview scale (%)", 25, 100, () => _theme.PreviewDownscalePercent, v => _theme.PreviewDownscalePercent = v, ref y);
         Toggle("Battery saver (10 fps previews)", () => _theme.BatterySaver, v => _theme.BatterySaver = v, ref y);
         Toggle("Auto-enable battery saver on battery", () => _theme.BatterySaverAuto, v => _theme.BatterySaverAuto = v, ref y);
-        _content.Controls.Add(new Label
+        var perfNote = new Label
         {
             Text = "Previews are captured at a lower resolution above N apps. Battery saver cuts live capture to 10 fps; the auto toggle enables it whenever the laptop runs on battery.",
             Left = 22,
             Top = y - 6,
-            Width = Cw,
-            Height = 46,
+            AutoSize = true,
+            MaximumSize = new Size(Cw, 0),
             ForeColor = ModernUI.SubText,
             Font = new Font("Segoe UI", 8f),
-        });
-        y += 46;
+        };
+        _content.Controls.Add(perfNote);
+        y = perfNote.Bottom + 8;
+
+        Toggle("Pause captures for fullscreen apps", () => _theme.PauseFullscreenCaptures,
+            v => _theme.PauseFullscreenCaptures = v, ref y);
+        FullRateApps(ref y);
 
         Section("Layout", ref y);
         Toggle("Enable canvas widgets (opt-in)", () => _theme.WidgetsEnabled, v => _theme.WidgetsEnabled = v, ref y);
@@ -475,6 +480,8 @@ internal sealed class SettingsForm : Form, IMessageFilter
         _theme.PreviewDownscalePercent = d.PreviewDownscalePercent;
         _theme.BatterySaver = d.BatterySaver;
         _theme.BatterySaverAuto = d.BatterySaverAuto;
+        _theme.PauseFullscreenCaptures = d.PauseFullscreenCaptures;
+        _theme.FullRatePreviewApps = new List<string>();
         _theme.ResetShortcuts();
         Emit();
         Build();
@@ -537,6 +544,91 @@ internal sealed class SettingsForm : Form, IMessageFilter
         };
         _content.Controls.Add(sw);
         y += 38;
+    }
+
+    private void FullRateApps(ref int y)
+    {
+        _content.Controls.Add(new Label
+        {
+            Text = "Full-frame-rate apps",
+            Left = 22,
+            Top = y,
+            AutoSize = true,
+            ForeColor = ModernUI.Text,
+        });
+        y += 22;
+        var sub = new Label
+        {
+            Text = "60 fps, full resolution, never paused by a fullscreen app.",
+            Left = 22,
+            Top = y,
+            AutoSize = true,
+            MaximumSize = new Size(Cw, 0),
+            ForeColor = ModernUI.SubText,
+            Font = new Font("Segoe UI", 8f),
+        };
+        _content.Controls.Add(sub);
+        y = sub.Bottom + 6;
+
+        _theme.NormalizeFullRateApps();
+        foreach (string app in _theme.FullRatePreviewApps.ToList())
+        {
+            string name = app;
+            _content.Controls.Add(new Label
+            {
+                Text = name,
+                Left = 22,
+                Top = y + 2,
+                AutoSize = true,
+                ForeColor = ModernUI.Text,
+            });
+            var rm = new Label
+            {
+                Text = "✕",
+                Left = Cw - 40,
+                Top = y,
+                Width = 24,
+                Height = 24,
+                ForeColor = ModernUI.SubText,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Cursor = Cursors.Hand,
+            };
+            rm.MouseEnter += (_, _) => rm.ForeColor = ModernUI.Text;
+            rm.MouseLeave += (_, _) => rm.ForeColor = ModernUI.SubText;
+            rm.Click += (_, _) =>
+            {
+                _theme.FullRatePreviewApps.Remove(name);
+                Emit();
+                RebuildPreservingScroll();
+            };
+            _content.Controls.Add(rm);
+            y += 28;
+        }
+
+        Button("Add app…", ModernUI.Accent, () =>
+        {
+            using var dlg = new OpenFileDialog
+            {
+                Title = "Add full-frame-rate app",
+                Filter = "Applications (*.exe)|*.exe",
+                CheckFileExists = true,
+            };
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            string name = WindowScanner.NormalizeProcessName(dlg.FileName).ToLowerInvariant();
+            if (name == "?" || _theme.IsFullRateApp(name)) return;
+            _theme.FullRatePreviewApps.Add(name);
+            _theme.NormalizeFullRateApps();
+            Emit();
+            RebuildPreservingScroll();
+        }, ref y);
+    }
+
+    /// <summary>Rebuilds the panel while keeping the current vertical scroll offset.</summary>
+    private void RebuildPreservingScroll()
+    {
+        int scroll = -_content.AutoScrollPosition.Y;
+        Build();
+        _content.AutoScrollPosition = new Point(0, scroll);
     }
 
     private void Toggle(string label, Func<bool> get, Action<bool> set, ref int y, bool beta = false)

@@ -23,8 +23,22 @@ internal sealed class CaptureManager : IDisposable
     private IntPtr _wallpaperHwnd;
     private ID2D1Bitmap? _staticWallpaper;
     private string? _staticPath;
+    private int _targetFps = 30;
+    // Windows belonging to full-rate apps: 60 fps at full resolution and exempt from the
+    // fullscreen capture pause. Empty by default, so the normal perf path is unchanged.
+    private readonly HashSet<IntPtr> _fullRate = new();
+
+    private float ScaleFor(IntPtr hwnd) =>
+        _fullRate.Contains(hwnd) ? 1f : PreviewScale;
+
+    private int FpsFor(IntPtr hwnd) =>
+        _fullRate.Contains(hwnd) ? 60 : _targetFps;
 
     public ID2D1Bitmap? WallpaperBitmap => _wallpaper?.Bitmap ?? _staticWallpaper;
+
+    /// <summary>True when the backdrop is a live window capture (animated wallpaper) rather
+    /// than the static desktop image; the renderer only caches the blurred static backdrop.</summary>
+    public bool WallpaperIsLive => _wallpaper?.Bitmap != null;
 
     public static bool IsSupported
     {
@@ -32,19 +46,61 @@ internal sealed class CaptureManager : IDisposable
     }
 
     /// <summary>Sets the preview downscale factor ([0.25, 1.0]) for all window captures.
-    /// Wallpaper captures always stay at full resolution.</summary>
+    /// Full-rate app windows and wallpaper captures always stay at full resolution.</summary>
     public void SetPreviewScale(float scale)
     {
         PreviewScale = WindowCapture.ClampPreviewScale(scale);
-        foreach (var cap in _caps.Values)
-            cap.SetPreviewScale(PreviewScale);
+        foreach (var (hwnd, cap) in _caps)
+            cap.SetPreviewScale(ScaleFor(hwnd));
+    }
+
+    /// <summary>Marks windows whose app is a full-rate exception: captured at 60 fps and full
+    /// resolution instead of the throttled preview path.</summary>
+    public void SetFullRateWindows(IEnumerable<IntPtr>? hwnds)
+    {
+        _fullRate.Clear();
+        if (hwnds != null)
+            foreach (IntPtr h in hwnds) _fullRate.Add(h);
+        foreach (var (hwnd, cap) in _caps)
+        {
+            cap.SetTargetFps(FpsFor(hwnd));
+            cap.SetPreviewScale(ScaleFor(hwnd));
+        }
     }
 
     private WindowCapture CreateCapture(IntPtr hwnd)
     {
         var cap = new WindowCapture(hwnd, _d3d, _ctx, _d2d, _rtDevice);
-        cap.SetPreviewScale(PreviewScale);
+        cap.SetPreviewScale(ScaleFor(hwnd));
+        cap.SetTargetFps(FpsFor(hwnd));
         return cap;
+    }
+
+    /// <summary>Throttles Windows.Graphics.Capture at the source to the rate the overlay actually
+    /// samples (30 fps normally, 10 fps in battery saver). Full-rate apps stay at 60 fps.</summary>
+    public void SetCaptureFps(int fps)
+    {
+        fps = Math.Clamp(fps, 5, 60);
+        if (_targetFps == fps) return;
+        _targetFps = fps;
+        foreach (var (hwnd, cap) in _caps) cap.SetTargetFps(FpsFor(hwnd));
+        _wallpaper?.SetTargetFps(fps);
+    }
+
+    /// <summary>Pumps only the full-rate captures (called at 60 Hz from the overlay loop).</summary>
+    public bool UpdateFullRate()
+    {
+        if (_fullRate.Count == 0) return false;
+        bool changed = false;
+        List<IntPtr>? heal = null, drop = null;
+        foreach (IntPtr hwnd in _fullRate)
+        {
+            if (_caps.TryGetValue(hwnd, out var cap))
+                changed |= PumpOne(hwnd, cap, ref heal, ref drop);
+        }
+        if ((drop?.Count ?? 0) > 0 || (heal?.Count ?? 0) > 0) changed = true;
+        ApplyDropHeal(drop, heal);
+        return changed;
     }
 
     public CaptureManager(ID3D11Device d3d, ID3D11DeviceContext ctx, ID2D1DeviceContext d2d)
@@ -95,21 +151,25 @@ internal sealed class CaptureManager : IDisposable
     private readonly Dictionary<IntPtr, int> _healAttempts = new();
     private readonly Dictionary<IntPtr, int> _failCounts = new();
 
-    public void Update()
+    public bool Update()
     {
+        bool changed = false;
         List<IntPtr>? heal = null;
         List<IntPtr>? drop = null;
         foreach (var (hwnd, cap) in _caps)
-            PumpOne(hwnd, cap, ref heal, ref drop);
+            changed |= PumpOne(hwnd, cap, ref heal, ref drop);
+        if ((drop?.Count ?? 0) > 0 || (heal?.Count ?? 0) > 0) changed = true;
         ApplyDropHeal(drop, heal);
-        try { _wallpaper?.Update(); } catch { }
+        try { changed |= _wallpaper?.Update() == true; } catch { }
+        return changed;
     }
 
     private readonly List<IntPtr> _keyBuf = new();
     private int _rrCursor;
 
-    public void UpdateStaggered(int budget)
+    public bool UpdateStaggered(int budget)
     {
+        bool changed = false;
         if (_caps.Count > 0)
         {
             _keyBuf.Clear();
@@ -122,18 +182,21 @@ internal sealed class CaptureManager : IDisposable
                 if (_rrCursor >= n) _rrCursor = 0;
                 IntPtr hwnd = _keyBuf[_rrCursor++];
                 if (_caps.TryGetValue(hwnd, out var cap))
-                    PumpOne(hwnd, cap, ref heal, ref drop);
+                    changed |= PumpOne(hwnd, cap, ref heal, ref drop);
             }
+            if ((drop?.Count ?? 0) > 0 || (heal?.Count ?? 0) > 0) changed = true;
             ApplyDropHeal(drop, heal);
         }
-        try { _wallpaper?.Update(); } catch { }
+        try { changed |= _wallpaper?.Update() == true; } catch { }
+        return changed;
     }
 
-    private void PumpOne(IntPtr hwnd, WindowCapture cap, ref List<IntPtr>? heal, ref List<IntPtr>? drop)
+    private bool PumpOne(IntPtr hwnd, WindowCapture cap, ref List<IntPtr>? heal, ref List<IntPtr>? drop)
     {
+        bool changed;
         try
         {
-            cap.Update();
+            changed = cap.Update();
             _failCounts.Remove(hwnd);
         }
         catch (Exception ex)
@@ -142,15 +205,16 @@ internal sealed class CaptureManager : IDisposable
             int f = _failCounts.GetValueOrDefault(hwnd) + 1;
             _failCounts[hwnd] = f;
             if (f >= 3) { Core.Log.Ex("Capture dropped (repeated failure)", ex); (drop ??= new()).Add(hwnd); }
-            return;
+            return false;
         }
 
-        if (cap.HasContent && !cap.IsClosed) { _healAttempts.Remove(hwnd); return; }
+        if (cap.HasContent && !cap.IsClosed) { _healAttempts.Remove(hwnd); return changed; }
 
         bool dead = cap.IsClosed || (!cap.HasContent && cap.LooksDead);
         if (dead && Native.NativeMethods.IsWindow(hwnd) &&
             _healAttempts.GetValueOrDefault(hwnd) < 5)
             (heal ??= new()).Add(hwnd);
+        return changed;
     }
 
     private void ApplyDropHeal(List<IntPtr>? drop, List<IntPtr>? heal)
@@ -197,7 +261,11 @@ internal sealed class CaptureManager : IDisposable
         _wallpaper = null;
         _wallpaperHwnd = hwnd;
         if (hwnd == IntPtr.Zero) return;
-        try { _wallpaper = new WindowCapture(hwnd, _d3d, _ctx, _d2d, _rtDevice); }
+        try
+        {
+            _wallpaper = new WindowCapture(hwnd, _d3d, _ctx, _d2d, _rtDevice);
+            _wallpaper.SetTargetFps(_targetFps);
+        }
         catch (Exception ex) { Core.Log.Ex("Wallpaper capture", ex); }
     }
 
@@ -287,7 +355,8 @@ internal sealed class CaptureManager : IDisposable
             try
             {
                 cap = new WindowCapture(hwnd, _d3d, _ctx, _d2d, _rtDevice);
-                cap.SetPreviewScale(PreviewScale);
+                cap.SetPreviewScale(ScaleFor(hwnd));
+                cap.SetTargetFps(FpsFor(hwnd));
                 _caps[hwnd] = cap;
                 if (!string.IsNullOrEmpty(snapshotKey)) _appKeys[hwnd] = snapshotKey;
                 created = true;

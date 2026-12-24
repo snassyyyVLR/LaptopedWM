@@ -38,7 +38,8 @@ previews, then switch, stack, arrange, annotate, and snap them however you want.
   directional focus, and trackpad pinch/swipe gestures.
 - **Adaptive preview quality.** Downscale live previews above a configurable app count, optional
   battery saver (manual or automatic on battery) with a top-left "Battery saver Active" badge,
-  and automatic capture pause while a fullscreen game/exclusive app was active.
+  optional fullscreen capture pause, and per-app full-frame-rate exceptions (60 fps, full
+  resolution, never paused by a fullscreen app).
 - **Other virtual desktops on the canvas.** Windows on other virtual desktops appear in labelled
   groups to the right of the current canvas; select one and press Enter to switch desktop and
   activate it.
@@ -208,6 +209,11 @@ redoes it. Click a tile to switch to it. Drag empty canvas to pan.
   of the overlay while active
 - Enable battery saver automatically on battery — opt-in auto mode (on by default); activates
   battery saver whenever Windows reports battery power
+- Pause captures for fullscreen apps (on by default) — turn off to keep live previews when the
+  overlay opens over a fullscreen game or video
+- Full-frame-rate apps — add an executable (for example `vlc`, `mpv`, or `chrome`) to run its
+  preview at 60 fps and full resolution, bypassing preview downscaling, battery-saver throttling,
+  and the fullscreen capture pause.
 
 **Settings → Customize → System** also has **Create desktop shortcut**, which creates (or
 refreshes) `LaptopedWM.lnk` on your Desktop.
@@ -247,15 +253,22 @@ Right-click the LaptopedWM tray icon:
 - While the overlay is hidden, every Windows Graphics Capture session/frame pool is released
   (including on Windows 11), scratch textures and the snapshot cache are freed, and only the
   tray/input hooks stay resident.
-- While open, redraw is capped at ~60 fps even on 120/144 Hz displays, and idle live-window
-  captures refresh at 30 fps instead of 60 fps.
+- While open, the overlay renders interactively at up to 60 fps (capped even on 120/144 Hz
+  displays) and only renders when something changes (a new live preview frame, input, or an
+  animation), with a 250 ms fallback so clocks and media still refresh.
+- Idle live-window captures refresh at 30 fps instead of 60 fps, throttled at the Windows
+  Graphics Capture source (`MinUpdateInterval`) as well as when sampled.
 - Battery saver cuts live captures to 10 fps and displays **Battery saver Active** at the top-left
   of the overlay; it is active when manually enabled, or when the automatic-on-battery toggle is
   on and Windows reports battery power.
 - If the foreground window when the overlay opens is a monitor-covering non-shell app (fullscreen
   game, exclusive fullscreen or borderless fullscreen video), live captures are paused for that
   overlay session — snapshot/icon previews are shown instead, and no background focus snapshot is
-  taken for fullscreen apps.
+  taken for fullscreen apps. Turn off **Pause captures for fullscreen apps**, or add the app to
+  **Full-frame-rate apps**, to keep capturing in that situation.
+- Apps in **Full-frame-rate apps** skip the 30/10 fps throttle, the preview downscaling, and the
+  fullscreen pause: their captures run at up to 60 fps and full resolution, and the overlay renders
+  at 60 fps while one of them is on the canvas.
 - When preview downscaling is enabled, captures above the app-count threshold render into
   smaller GPU textures (the latest full-resolution capture frame is still used for black-frame
   detection), reducing preview memory and bandwidth at the cost of some sharpness.
