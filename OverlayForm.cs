@@ -2094,8 +2094,11 @@ internal sealed partial class OverlayForm : Form
 
     private void ReassertOverlayBounds()
     {
-        if (_open && _overlayMonitorBounds != Rectangle.Empty && Bounds != _overlayMonitorBounds)
-            Bounds = _overlayMonitorBounds;
+        // Also runs while ShowCanvas is still positioning the form (before _open): WinForms adopts
+        // the WM_DPICHANGED suggested rect as soon as the hidden form moves to a monitor with
+        // different DPI scaling, which would otherwise put the overlay on the wrong monitor/size.
+        Rectangle keep = MonitorGeometry.RetainOverlayMonitorBounds(_overlayMonitorBounds, Bounds);
+        if (Bounds != keep) Bounds = keep;
         if (!_open || ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
         _camera.Viewport = new Vector2(ClientSize.Width, ClientSize.Height);
         _renderer?.Resize(ClientSize.Width, ClientSize.Height);
@@ -2121,6 +2124,10 @@ internal sealed partial class OverlayForm : Form
         _overlayAnchorHwnd = targetWindow;
         Rectangle targetBounds = ResolveOverlayMonitorBounds(targetWindow);
         _overlayMonitorBounds = targetBounds;
+        if (Bounds != targetBounds) Bounds = targetBounds;
+        // Moving the hidden form onto a monitor with different DPI scaling lets WinForms adopt the
+        // WM_DPICHANGED suggested rect (the old size scaled for the new DPI, so the overlay ends up
+        // smaller/bigger than the monitor). Now that the DPI change is processed, set it again.
         if (Bounds != targetBounds) Bounds = targetBounds;
 
         _committing = false;
@@ -2240,6 +2247,10 @@ internal sealed partial class OverlayForm : Form
 
         _lastTicks = _clock.ElapsedTicks;
         _open = true;
+        // WinForms may have adopted a WM_DPICHANGED suggested rect while Show() moved the form onto
+        // the target monitor; sync bounds, viewport, renderer and safe area with the final size.
+        ReassertOverlayBounds();
+        Log.Write($"overlay-monitor: fg=0x{targetWindow:X} target={targetBounds} actual={Bounds}");
         _warmup = 0.7f;
         _hook.OverlayOpen = true;
         SetTouchpadActive(true);

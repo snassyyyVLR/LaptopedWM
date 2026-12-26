@@ -62,6 +62,13 @@ internal static class MonitorGeometry
         return best;
     }
 
+    /// <summary>Bounds the overlay keeps when it processes WM_DPICHANGED. WinForms adopts the
+    /// suggested rect Windows provides, which is the old window rect scaled for the new DPI and can
+    /// land on another monitor when displays use different scaling; the overlay must stay exactly on
+    /// the monitor chosen for the current open. Keeps the suggested bounds when none was chosen.</summary>
+    public static Rectangle RetainOverlayMonitorBounds(Rectangle overlayMonitor, Rectangle suggested) =>
+        overlayMonitor != Rectangle.Empty ? overlayMonitor : suggested;
+
     /// <summary>Where the settings panel slides in from and rests inside its working area.</summary>
     public static (int StartLeft, int TargetLeft) PanelSlide(Rectangle workArea, int panelWidth) =>
         (workArea.Right, workArea.Right - panelWidth);

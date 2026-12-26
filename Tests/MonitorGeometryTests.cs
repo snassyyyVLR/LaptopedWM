@@ -74,6 +74,25 @@ public class MonitorGeometryTests
     }
 
     [Fact]
+    public void RetainOverlayMonitorBounds_IgnoresDpiSuggestedRectOnAnotherMonitor()
+    {
+        // Laptop primary at 125% (1920x1080 physical) with a 100% external monitor to the right.
+        // After ShowCanvas moves the overlay to the external monitor, WinForms handles
+        // WM_DPICHANGED by adopting the suggested rect scaled for the new DPI, which can land on
+        // the laptop; the overlay must keep the monitor bounds chosen for this open.
+        var external = new Rectangle(1920, 0, 2560, 1440);
+        var suggestedOnLaptop = new Rectangle(1536, 0, 2048, 1152);
+        Assert.Equal(external, MonitorGeometry.RetainOverlayMonitorBounds(external, suggestedOnLaptop));
+    }
+
+    [Fact]
+    public void RetainOverlayMonitorBounds_NoChosenMonitor_KeepsSuggestedBounds()
+    {
+        var suggested = new Rectangle(10, 20, 300, 200);
+        Assert.Equal(suggested, MonitorGeometry.RetainOverlayMonitorBounds(Rectangle.Empty, suggested));
+    }
+
+    [Fact]
     public void PanelSlide_StartsAtAndRestsAgainstTheWorkingAreaRightEdge()
     {
         var work = new Rectangle(1920, 0, 1920, 1040);

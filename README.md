@@ -157,7 +157,7 @@ Measured on a 1920×1080 laptop with the overlay open and several live windows:
   ```powershell
   dotnet build LaptopedWM.csproj -c Release
   dotnet test Tests\LaptopedWM.Tests.csproj -c Release
-  .\scripts\release.ps1 -Version 1.9.4
+  .\scripts\release.ps1 -Version 1.9.5
   ```
 
   The release script publishes a self-contained single-file win-x64 exe, optionally code-signs

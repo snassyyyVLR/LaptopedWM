@@ -202,12 +202,14 @@ internal sealed partial class OverlayForm
     {
         const int WM_DISPLAYCHANGE = 0x007E;
         const int WM_DPICHANGED = 0x02E0;
-        if (_open && m.Msg == WM_DPICHANGED)
+        if (m.Msg == WM_DPICHANGED && (_open || _overlayMonitorBounds != Rectangle.Empty))
         {
             try
             {
-                // WinForms may otherwise adopt the DPI-suggested rect and stop covering the
-                // monitor; re-assert the chosen monitor bounds after the DPI update.
+                // WinForms handles WM_DPICHANGED by adopting Windows' suggested rect, which on
+                // mixed-DPI displays can be scaled onto another monitor. This also fires while
+                // ShowCanvas is positioning the form (before _open is set), so re-assert the
+                // chosen monitor bounds for that phase too.
                 base.WndProc(ref m);
                 ReassertOverlayBounds();
                 return;
