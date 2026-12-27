@@ -137,8 +137,11 @@ internal sealed partial class OverlayForm
         _committing = true;
         _commitElapsed = 0f;
         _promoteArmed = false;
-        if (TryFramePerfect(it, out Vector2 center, out float zoom))
-            _camera.TweenTo(center, zoom, CommitDuration, easeOut: true);
+        // Center the tile on the viewport (not at the window's old desktop position): the real
+        // window is promoted centred on the tile, so apps positioned anywhere on the desktop end
+        // up properly centred when focused in place.
+        if (TryFramePerfect(it, out _, out float zoom))
+            _camera.TweenTo(it.WorldCenter, zoom, CommitDuration, easeOut: true);
         else
             _camera.FocusFill(it, CommitDuration);
         _renderDirty = true;

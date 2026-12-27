@@ -2653,6 +2653,15 @@ internal sealed partial class OverlayForm : Form
 
         if (hwnd != IntPtr.Zero) { BumpMru(hwnd); ActivateVerified(hwnd); }
         _controlActivatedHwnd = hwnd;
+        // Switching desktop re-inventories the new desktop's windows and re-zooms the canvas to
+        // fit them instead of keeping the previous desktop's camera position/zoom.
+        try
+        {
+            RefreshItems();
+            if (_items.Count > 0) _camera.FitAll(_items, animate: true);
+            _promoteArmed = false;
+        }
+        catch (Exception ex) { Log.Ex("FinalizeCommit.Refit", ex); }
         _promotedKeepOnHide = true;
         HideOverlay();
     }
@@ -3006,8 +3015,22 @@ internal sealed partial class OverlayForm : Form
 
     private void OnAltTab(bool shift)
     {
-
-        if (_open) { CycleSelection(shift); return; }
+        if (_open)
+        {
+            if (NativeMethods.GetForegroundWindow() != Handle && _promotedHwnd != IntPtr.Zero)
+            {
+                // Overview key while an app is focused: come back to the canvas and re-zoom to
+                // fit all windows (the focused app reverts to its preview).
+                ReturnFocusToOverlayForCanvasInput();
+                ClearHoverState();
+                _promoteArmed = false;
+                if (_items.Count > 0) _camera.FitAll(_items, animate: true);
+                _renderDirty = true;
+                return;
+            }
+            CycleSelection(shift);
+            return;
+        }
 
         try
         {
