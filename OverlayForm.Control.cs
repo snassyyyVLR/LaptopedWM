@@ -1,0 +1,350 @@
+using System.Drawing;
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Windows.Forms;
+using LaptopedWM.Core;
+using LaptopedWM.Native;
+
+namespace LaptopedWM;
+
+// Named-pipe control channel (newline-delimited JSON): optional integration surface for
+// LaptopedUI / external shells and the `LaptopedWM.exe --toggle-overview` style CLI switches.
+// The app works fully standalone without any client connected. See Core/ControlPipe.cs.
+internal sealed partial class OverlayForm
+{
+    private ControlServer? _control;
+    private System.Windows.Forms.Timer? _controlTimer;
+    private string _controlWindowsDigest = "";
+
+    // Dock rects reported by the shell via set-dock-rect, keyed by normalized monitor name
+    // ("DISPLAY1"), in physical pixels. Folded into the overlay's top/bottom safe area.
+    private readonly Dictionary<string, Rectangle> _dockRects = new(StringComparer.OrdinalIgnoreCase);
+
+    // Workspace registry/active id synced with the shell. The window cloaking itself is owned by
+    // the WM layer; until that lands, switching only updates state and emits workspace.changed.
+    private readonly List<(string Id, string Monitor, string Name)> _controlWorkspaces = new();
+    private string _activeWorkspace = "default";
+
+    // Set by CloseOverlay/FinalizeCommit right before HideOverlay so overview.closed can report
+    // which window received focus.
+    private IntPtr _controlActivatedHwnd;
+
+    private void InitializeControlChannel()
+    {
+        try
+        {
+            _control = new ControlServer(ControlPipe.PipeName, DispatchControlCommand);
+            _control.Start();
+            _controlTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+            _controlTimer.Tick += (_, _) => ControlInventoryTick();
+            _controlTimer.Start();
+        }
+        catch (Exception ex) { Log.Ex("ControlServer.Start", ex); }
+    }
+
+    private void DisposeControlChannel()
+    {
+        try { _controlTimer?.Stop(); _controlTimer?.Dispose(); } catch { }
+        try { _control?.Dispose(); } catch { }
+        _control = null;
+        _controlTimer = null;
+    }
+
+    /// <summary>Called on a pipe thread: ping is answered inline; everything else runs on the UI
+    /// thread through Invoke.</summary>
+    private JsonNode? DispatchControlCommand(JsonObject req)
+    {
+        string cmd = JsonString(req["cmd"]);
+        if (cmd.Length == 0) throw new InvalidOperationException("missing 'cmd'");
+
+        if (cmd == "ping") return PingPayload();
+
+        JsonNode? result = null;
+        Exception? error = null;
+        void Run()
+        {
+            try { result = ExecuteControlCommand(cmd, req); }
+            catch (Exception ex) { error = ex; }
+        }
+
+        if (!IsHandleCreated || IsDisposed) throw new InvalidOperationException("overlay not ready");
+        try
+        {
+            if (InvokeRequired) Invoke((Action)Run);
+            else Run();
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException("overlay unavailable: " + ex.Message);
+        }
+        if (error != null) throw error;
+        return result;
+    }
+
+    private static JsonObject PingPayload() => new()
+    {
+        ["pong"] = true,
+        ["protocol"] = ControlPipe.ProtocolVersion,
+        ["version"] = typeof(OverlayForm).Assembly.GetName().Version?.ToString() ?? "",
+    };
+
+    private JsonNode? ExecuteControlCommand(string cmd, JsonObject req)
+    {
+        switch (cmd)
+        {
+            case "ping":
+                return PingPayload();
+            case "status":
+                return BuildControlStatus();
+            case "toggle-overview":
+                if (_open) CloseOverlay(false);
+                else OnAltTab(false);
+                return null;
+            case "open-overview":
+                if (!_open && !_committing) OnAltTab(false);
+                return null;
+            case "close-overview":
+                if (_open) CloseOverlay(false);
+                return null;
+            case "confirm-overview":
+                if (_open && !_committing)
+                {
+                    if (_selected >= 0 && _selected < _items.Count) BeginCommit(_selected);
+                    else CloseOverlay(false);
+                }
+                return null;
+            case "cycle-overview":
+                {
+                    bool prev = DirectionIsPrevious(JsonString(req["direction"]));
+                    if (!_open && !_committing) OnAltTab(false);
+                    if (_open && !_committing) CycleSelection(prev);
+                    var r = new JsonObject { ["open"] = _open, ["selected"] = _selected };
+                    if (_open && _selected >= 0 && _selected < _items.Count)
+                        r["selectedHwnd"] = (long)_items[_selected].Hwnd;
+                    return r;
+                }
+            case "list-windows":
+                return new JsonObject { ["windows"] = BuildWindowsJson(WindowScanner.Scan(Handle)) };
+            case "set-dock-rect":
+                ApplyDockRectReport(req);
+                return null;
+            case "set-workspaces":
+                ApplyWorkspacesReport(req);
+                return null;
+            case "switch-workspace":
+                SwitchWorkspace(JsonString(req["id"]));
+                return null;
+            case "assign-window":
+                return null; // accepted; per-window workspace assignment lands with the WM cloak layer
+            default:
+                throw new InvalidOperationException($"unknown command '{cmd}'");
+        }
+    }
+
+    private JsonObject BuildControlStatus()
+    {
+        var o = new JsonObject
+        {
+            ["open"] = _open,
+            ["selected"] = _selected,
+            ["workspace"] = _activeWorkspace,
+            ["protocol"] = ControlPipe.ProtocolVersion,
+            ["version"] = typeof(OverlayForm).Assembly.GetName().Version?.ToString() ?? "",
+        };
+        if (_overlayMonitorBounds != Rectangle.Empty)
+        {
+            o["monitor"] = MonitorDeviceNameFor(_overlayMonitorBounds);
+            o["bounds"] = RectJson(_overlayMonitorBounds);
+        }
+        if (_open && _selected >= 0 && _selected < _items.Count)
+        {
+            var it = _items[_selected];
+            o["selectedWindow"] = new JsonObject
+            {
+                ["hwnd"] = (long)it.Hwnd,
+                ["title"] = it.Title,
+                ["app"] = AppName(it.AppKey),
+            };
+        }
+        return o;
+    }
+
+    private JsonArray BuildWindowsJson(List<WindowItem> list)
+    {
+        var arr = new JsonArray();
+        foreach (var it in list)
+        {
+            var entry = new JsonObject
+            {
+                ["hwnd"] = (long)it.Hwnd,
+                ["title"] = it.Title,
+                ["app"] = AppName(it.AppKey),
+                ["pid"] = WindowScanner.ProcessIdOf(it.Hwnd),
+                ["minimized"] = it.IsMinimized,
+            };
+            if (NativeMethods.GetWindowRect(it.Hwnd, out NativeMethods.RECT wr))
+                entry["bounds"] = new JsonObject
+                {
+                    ["left"] = wr.Left, ["top"] = wr.Top, ["right"] = wr.Right, ["bottom"] = wr.Bottom,
+                };
+            arr.Add(entry);
+        }
+        return arr;
+    }
+
+    /// <summary>Periodic window-inventory digest: only scans when a subscriber is connected and
+    /// only emits windows.changed when the list actually changed.</summary>
+    private void ControlInventoryTick()
+    {
+        try
+        {
+            if (_control == null || !_control.HasSubscribers) return;
+            var list = WindowScanner.Scan(Handle);
+            var sb = new StringBuilder();
+            foreach (var it in list)
+                sb.Append((long)it.Hwnd).Append(':').Append(it.IsMinimized ? '1' : '0').Append(':').Append(it.Title).Append('\n');
+            string digest = sb.ToString();
+            if (digest == _controlWindowsDigest) return;
+            _controlWindowsDigest = digest;
+            BroadcastControl(new JsonObject { ["event"] = "windows.changed", ["windows"] = BuildWindowsJson(list) });
+        }
+        catch (Exception ex) { Log.Ex("Control.InventoryTick", ex); }
+    }
+
+    private void ApplyDockRectReport(JsonObject req)
+    {
+        string monitorKey = ControlPipe.NormalizeMonitorName(JsonString(req["monitor"]));
+        if (monitorKey.Length == 0) throw new InvalidOperationException("set-dock-rect requires 'monitor'");
+        if (req["rect"] is JsonObject r)
+        {
+            int l = JsonInt(r["left"]), t = JsonInt(r["top"]), rt = JsonInt(r["right"]), b = JsonInt(r["bottom"]);
+            if (rt <= l || b <= t) _dockRects.Remove(monitorKey);
+            else _dockRects[monitorKey] = Rectangle.FromLTRB(l, t, rt, b);
+        }
+        else
+        {
+            _dockRects.Remove(monitorKey);
+        }
+        if (_open)
+        {
+            ApplySafeArea();
+            _renderDirty = true;
+        }
+    }
+
+    private void ApplyWorkspacesReport(JsonObject req)
+    {
+        if (req["workspaces"] is JsonArray arr)
+        {
+            _controlWorkspaces.Clear();
+            foreach (var n in arr)
+            {
+                if (n is not JsonObject w) continue;
+                string id = JsonString(w["id"]);
+                if (id.Length == 0) continue;
+                string name = JsonString(w["name"]);
+                _controlWorkspaces.Add((id, JsonString(w["monitor"]), name.Length > 0 ? name : id));
+            }
+        }
+        string active = JsonString(req["active"]);
+        if (active.Length > 0) _activeWorkspace = active;
+        BroadcastWorkspaceChanged();
+    }
+
+    private void SwitchWorkspace(string id)
+    {
+        id = id.Trim();
+        if (id.Length == 0) throw new InvalidOperationException("switch-workspace requires 'id'");
+        _activeWorkspace = id;
+        BroadcastWorkspaceChanged();
+    }
+
+    private void BroadcastWorkspaceChanged()
+    {
+        var arr = new JsonArray();
+        foreach (var w in _controlWorkspaces)
+            arr.Add(new JsonObject { ["id"] = w.Id, ["monitor"] = w.Monitor, ["name"] = w.Name });
+        BroadcastControl(new JsonObject { ["event"] = "workspace.changed", ["active"] = _activeWorkspace, ["workspaces"] = arr });
+    }
+
+    private void BroadcastControl(JsonObject evt)
+    {
+        try { _control?.Broadcast(evt); } catch (Exception ex) { Log.Ex("Control.Broadcast", ex); }
+    }
+
+    private void BroadcastOverviewOpened()
+    {
+        if (_control == null || !_control.HasSubscribers) return;
+        BroadcastControl(new JsonObject
+        {
+            ["event"] = "overview.opened",
+            ["monitor"] = MonitorDeviceNameFor(_overlayMonitorBounds),
+            ["bounds"] = RectJson(_overlayMonitorBounds),
+        });
+    }
+
+    private void BroadcastOverviewClosed()
+    {
+        long activated = (long)_controlActivatedHwnd;
+        _controlActivatedHwnd = IntPtr.Zero;
+        BroadcastControl(new JsonObject
+        {
+            ["event"] = "overview.closed",
+            ["activatedHwnd"] = activated,
+        });
+    }
+
+    /// <summary>Foreground changed while the overlay is hidden: tell subscribers which real window
+    /// now has focus (skip our own windows).</summary>
+    private void OnForegroundChangedForControl(IntPtr root)
+    {
+        try
+        {
+            if (_control == null || !_control.HasSubscribers) return;
+            if (root == IntPtr.Zero || root == Handle) return;
+            if (WindowScanner.ProcessIdOf(root) == Environment.ProcessId) return;
+            BroadcastControl(new JsonObject
+            {
+                ["event"] = "window.focused",
+                ["hwnd"] = (long)root,
+                ["title"] = WindowScanner.TitleForWindow(root),
+                ["app"] = WindowScanner.ProcessNameForWindow(root),
+            });
+        }
+        catch (Exception ex) { Log.Ex("Control.window.focused", ex); }
+    }
+
+    private static string AppName(string appKey)
+    {
+        int sep = appKey.IndexOf('|');
+        return sep > 0 ? appKey[..sep] : appKey;
+    }
+
+    private static JsonObject RectJson(Rectangle r) => new()
+    {
+        ["left"] = r.Left, ["top"] = r.Top, ["right"] = r.Right, ["bottom"] = r.Bottom,
+    };
+
+    private static string MonitorDeviceNameFor(Rectangle monitor)
+    {
+        try { return Screen.FromRectangle(monitor)?.DeviceName ?? ""; }
+        catch { return ""; }
+    }
+
+    private static string JsonString(JsonNode? node)
+    {
+        try { return node?.GetValue<string>() ?? ""; }
+        catch { return ""; }
+    }
+
+    private static int JsonInt(JsonNode? node)
+    {
+        try { return node == null ? 0 : (int)Math.Round(node.GetValue<double>()); }
+        catch { return 0; }
+    }
+
+    private static bool DirectionIsPrevious(string direction) =>
+        direction.Equals("previous", StringComparison.OrdinalIgnoreCase) ||
+        direction.Equals("prev", StringComparison.OrdinalIgnoreCase) ||
+        direction.Equals("back", StringComparison.OrdinalIgnoreCase);
+}

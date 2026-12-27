@@ -188,6 +188,7 @@ internal sealed partial class OverlayForm : Form
         IntPtr root = NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT);
         if (root == IntPtr.Zero) return;
         BumpMru(root);
+        OnForegroundChangedForControl(root);
 
         // The window that just became foreground (including after a virtual-desktop switch) is
         // visible and rendering right now. Captures are paused while hidden, so refresh its
@@ -326,6 +327,8 @@ internal sealed partial class OverlayForm : Form
             await CheckForUpdatesAsync();
         };
         updateTimer.Start();
+
+        InitializeControlChannel();
     }
 
     private async Task CheckForUpdatesAsync(bool manual = false)
@@ -2254,6 +2257,7 @@ internal sealed partial class OverlayForm : Form
         _warmup = 0.7f;
         _hook.OverlayOpen = true;
         SetTouchpadActive(true);
+        BroadcastOverviewOpened();
     }
 
     private void StealForeground()
@@ -2338,6 +2342,7 @@ internal sealed partial class OverlayForm : Form
         IntPtr hwnd = idx >= 0 && idx < _items.Count ? _items[idx].Hwnd : IntPtr.Zero;
 
         if (hwnd != IntPtr.Zero) { BumpMru(hwnd); WindowScanner.Activate(hwnd); }
+        _controlActivatedHwnd = hwnd;
         HideOverlay();
     }
 
@@ -2409,6 +2414,7 @@ internal sealed partial class OverlayForm : Form
         _commitTargetHwnd = IntPtr.Zero;
 
         if (hwnd != IntPtr.Zero) { BumpMru(hwnd); ActivateVerified(hwnd); }
+        _controlActivatedHwnd = hwnd;
         HideOverlay();
     }
 
@@ -2466,8 +2472,23 @@ internal sealed partial class OverlayForm : Form
             ? _overlayMonitorBounds
             : ResolveOverlayMonitorBounds(_overlayAnchorHwnd);
         Rectangle workArea = monitor;
-        try { workArea = Screen.FromRectangle(monitor)?.WorkingArea ?? monitor; } catch { }
+        string deviceName = "";
+        try
+        {
+            var scr = Screen.FromRectangle(monitor);
+            if (scr != null) { workArea = scr.WorkingArea; deviceName = ControlPipe.NormalizeMonitorName(scr.DeviceName); }
+        }
+        catch { }
         var (top, bottom) = MonitorGeometry.SafeAreaInsets(monitor, workArea);
+        // A shell that does not register an AppBar (e.g. LaptopedUI) reports its dock rect over the
+        // control pipe; fold bottom/top docks into the safe area for this monitor.
+        if (deviceName.Length > 0 && _dockRects.TryGetValue(deviceName, out Rectangle dock) &&
+            dock.Width > 0 && dock.Height > 0 && dock.Left < monitor.Right && dock.Right > monitor.Left &&
+            dock.Top >= monitor.Top && dock.Bottom <= monitor.Bottom)
+        {
+            top = MathF.Max(top, MathF.Max(0, dock.Top - monitor.Top));
+            bottom = MathF.Max(bottom, MathF.Max(0, monitor.Bottom - dock.Bottom));
+        }
         _safeTopPx = top;
         _safeBottomPx = bottom;
         _renderer.SetSafeArea(top, bottom);
@@ -2601,6 +2622,7 @@ internal sealed partial class OverlayForm : Form
 
     private void HideOverlay()
     {
+        bool wasOpenForControl = _open;
         StopSwipeSwitching();
         CancelPanMomentum();
         SetTouchpadActive(false);
@@ -2677,6 +2699,7 @@ internal sealed partial class OverlayForm : Form
         DrawStore.Save(_strokes);
         SaveWorkspaces();
         StandInStore.Save(_standIns);
+        if (wasOpenForControl) BroadcastOverviewClosed();
     }
 
     private void PostToUi(Action action)
@@ -4376,6 +4399,7 @@ internal sealed partial class OverlayForm : Form
     {
         if (disposing)
         {
+            DisposeControlChannel();
             SetDesktopIconsHidden(false);
             _drawSaveDebounce.Dispose();
             _widgetSaveDebounce.Dispose();

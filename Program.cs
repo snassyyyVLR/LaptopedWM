@@ -31,6 +31,14 @@ internal static class Program
             return;
         }
 
+        // Control CLI: forward one command to the running instance over the control pipe and exit.
+        // These switches never start a second resident instance.
+        if (TryRunControlCli(args, out int controlExit))
+        {
+            Environment.ExitCode = controlExit;
+            return;
+        }
+
         // One resident instance only: duplicate launchers would fight over hooks, raw input,
         // and the touchpad gesture controller.
         using var singleInstance = new Mutex(true, @"Local\LaptopedWM.SingleInstance", out bool isNew);
@@ -66,5 +74,61 @@ internal static class Program
         // Use TerminateProcess rather than Environment.Exit: managed shutdown/finalizers can
         // stall on D3D/WGC resources and leave a stray process holding the single-instance lock.
         Native.NativeMethods.TerminateProcess(Native.NativeMethods.GetCurrentProcess(), 0);
+    }
+
+    /// <summary>Handles the control-pipe CLI switches. Returns false when args are not ours.</summary>
+    private static bool TryRunControlCli(string[] args, out int exitCode)
+    {
+        exitCode = 0;
+        if (args.Length == 0) return false;
+
+        string? json;
+        if (args[0] == "--control")
+        {
+            if (args.Length < 2)
+            {
+                Console.Error.WriteLine("usage: LaptopedWM.exe --control '<json>'");
+                exitCode = 2;
+                return true;
+            }
+            json = args[1];
+        }
+        else
+        {
+            string? cmd = args[0] switch
+            {
+                "--toggle-overview" => "toggle-overview",
+                "--open-overview" => "open-overview",
+                "--close-overview" => "close-overview",
+                "--confirm-overview" => "confirm-overview",
+                "--cycle-overview" => "cycle-overview",
+                "--status" => "status",
+                "--list-windows" => "list-windows",
+                "--ping" => "ping",
+                _ => null,
+            };
+            if (cmd == null) return false;
+            if (cmd == "cycle-overview")
+            {
+                string dir = args.Length > 1 && args[1].StartsWith("prev", StringComparison.OrdinalIgnoreCase)
+                    ? "previous" : "next";
+                json = $"{{\"cmd\":\"cycle-overview\",\"direction\":\"{dir}\"}}";
+            }
+            else
+            {
+                json = $"{{\"cmd\":\"{cmd}\"}}";
+            }
+        }
+
+        string? reply = ControlClient.Send(json);
+        if (reply == null)
+        {
+            Console.Error.WriteLine("LaptopedWM: control pipe not reachable (is LaptopedWM running?)");
+            exitCode = 2;
+            return true;
+        }
+        Console.WriteLine(reply);
+        exitCode = reply.Contains("\"ok\":true", StringComparison.Ordinal) ? 0 : 1;
+        return true;
     }
 }

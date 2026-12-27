@@ -23,6 +23,17 @@ internal static class WindowScanner
         "Default IME",
     };
 
+    // Third-party shell surfaces (LaptopedUI / Seelen) and our own process's windows are never
+    // part of the window list. Explorer's shell classes are in ClassBlocklist, so this works both
+    // with the stock explorer shell and in an explorer-less session where LaptopedUI is the shell.
+    private static readonly HashSet<string> ProcessBlocklist = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "seelen-ui",
+        "LaptopedUI",
+        "slu-service",
+        "LaptopedWM",
+    };
+
     public static List<WindowItem> Scan(IntPtr selfHwnd, bool includeMinimized = true,
     Dictionary<string, Vector2>? sizeCache = null)
     {
@@ -57,6 +68,8 @@ internal static class WindowScanner
 
             string title = GetTitle(hWnd, len);
             if (string.IsNullOrWhiteSpace(title)) return true;
+
+            if (ProcessBlocklist.Contains(ProcessNameOf(hWnd))) return true;
 
             bool minimized = IsIconic(hWnd);
             if (minimized && !includeMinimized) return true;
@@ -116,6 +129,17 @@ internal static class WindowScanner
 
     /// <summary>Executable name without directory or ".exe" (e.g. "chrome", "vlc").</summary>
     public static string ProcessNameForWindow(IntPtr hwnd) => ProcessNameOf(hwnd);
+
+    /// <summary>Current title of a top-level window (empty when it has none / is gone).</summary>
+    public static string TitleForWindow(IntPtr hwnd)
+    {
+        try
+        {
+            int len = GetWindowTextLength(hwnd);
+            return len > 0 ? GetTitle(hwnd, len) : "";
+        }
+        catch { return ""; }
+    }
 
     public static int ProcessIdOf(IntPtr hwnd)
     {
@@ -283,6 +307,8 @@ internal static class WindowScanner
             if (ClassBlocklist.Contains(cls)) return true;
             string title = GetTitle(hWnd, len);
             if (string.IsNullOrWhiteSpace(title)) return true;
+
+            if (ProcessBlocklist.Contains(ProcessNameOf(hWnd))) return true;
 
             bool minimized = IsIconic(hWnd);
             int x, y, w, h;
