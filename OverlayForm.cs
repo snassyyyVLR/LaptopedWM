@@ -166,6 +166,11 @@ internal sealed partial class OverlayForm : Form
     private static readonly List<IntPtr> Mru = new();
     private readonly NativeMethods.WinEventDelegate _foreProc;
     private IntPtr _foreHook;
+    // Object-level WinEvent hook (create/destroy/show/hide/name) + minimize events: window
+    // tracking must not depend on explorer broadcasting HSHELL messages (explorer-less shell).
+    private readonly NativeMethods.WinEventDelegate _windowEventsProc;
+    private IntPtr _objHook, _minHook;
+    private System.Windows.Forms.Timer? _wmEventTimer;
 
     private TouchpadRawInput? _touchpadRaw;
     private readonly System.Windows.Forms.Timer _swipeDismissTimer = new() { Interval = 25 };
@@ -174,6 +179,21 @@ internal sealed partial class OverlayForm : Form
 
     private const int WM_KEYDOWN = 0x0100;
     private const int WM_KEYUP = 0x0101;
+
+    private void OnWindowEvent(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild,
+        uint thread, uint time)
+    {
+        if (idObject != NativeMethods.OBJID_WINDOW || hwnd == IntPtr.Zero) return;
+        if (ev == NativeMethods.EVENT_OBJECT_CLOAKED || ev == NativeMethods.EVENT_OBJECT_UNCLOAKED) return;
+        // Coalesce bursts (opening a window fires several events) into one reconcile/inventory pass.
+        try
+        {
+            if (_wmEventTimer == null) return;
+            _wmEventTimer.Stop();
+            _wmEventTimer.Start();
+        }
+        catch { }
+    }
 
     private void OnForegroundChanged(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild,
     uint thread, uint time)
@@ -235,8 +255,11 @@ internal sealed partial class OverlayForm : Form
 
     private const float NudgeStep = 20f;
 
-    public OverlayForm()
+    private readonly bool _safeStart;
+
+    public OverlayForm(bool safeStart = false)
     {
+        _safeStart = safeStart;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -286,6 +309,22 @@ internal sealed partial class OverlayForm : Form
             NativeMethods.EVENT_SYSTEM_FOREGROUND, NativeMethods.EVENT_SYSTEM_FOREGROUND,
             IntPtr.Zero, _foreProc, 0, 0,
             NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
+
+        _windowEventsProc = OnWindowEvent;
+        const uint hookFlags = NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS;
+        _objHook = NativeMethods.SetWinEventHook(
+            NativeMethods.EVENT_OBJECT_CREATE, NativeMethods.EVENT_OBJECT_NAMECHANGE,
+            IntPtr.Zero, _windowEventsProc, 0, 0, hookFlags);
+        _minHook = NativeMethods.SetWinEventHook(
+            NativeMethods.EVENT_SYSTEM_MINIMIZESTART, NativeMethods.EVENT_SYSTEM_MINIMIZEEND,
+            IntPtr.Zero, _windowEventsProc, 0, 0, hookFlags);
+        _wmEventTimer = new System.Windows.Forms.Timer { Interval = 200 };
+        _wmEventTimer.Tick += (_, _) =>
+        {
+            _wmEventTimer?.Stop();
+            try { _wmCloak?.Reconcile(); } catch (Exception ex) { Core.Log.Ex("WindowEvents.Reconcile", ex); }
+            ControlInventoryTick();
+        };
 
         _focusTimer = new System.Windows.Forms.Timer { Interval = 80 };
         _focusTimer.Tick += (_, _) => FocusCaptureTick();
@@ -632,6 +671,7 @@ internal sealed partial class OverlayForm : Form
         if (_renderer == null)
         {
             _renderer = new Renderer(Handle, ClientSize.Width, ClientSize.Height, AppTheme);
+            _renderer.UseDwmThumbnails = _useDwmThumbnails;
             _renderer.ContentFadeProvider = h => _captures?.GetContentFade(h) ?? 1f;
             _renderer.IconProvider = it => _captures?.GetIcon(it);
             _renderer.SnapshotProvider = it => _captures?.GetSnapshot(it);
@@ -646,13 +686,18 @@ internal sealed partial class OverlayForm : Form
             {
                 if (_renderer == null || !_open || _captures != null || !CaptureManager.IsSupported) return;
                 _captures = new CaptureManager(_renderer.D3DDevice, _renderer.D3DContext, _renderer.D2D);
-                _captures.Sync(_allWindows);
                 _captures.SetFullRateWindows(_fullRateHwnds);
                 ApplyPreviewScale();
                 SyncWallpaper();
-                if (_pauseCapturesForFullscreen) _captures.PauseAll();
+                if (_useDwmThumbnails)
+                {
+                    // Tiles are DWM thumbnails; do not recreate per-window WGC sessions.
+                    _captures.PauseAll();
+                }
+                else if (_pauseCapturesForFullscreen) _captures.PauseAll();
                 else
                 {
+                    _captures.Sync(_allWindows);
                     _captures.RefreshAll();
                     _captures.ResetHeal();
                     _captures.Update();
@@ -2214,18 +2259,25 @@ internal sealed partial class OverlayForm : Form
         if (CaptureManager.IsSupported)
         {
             _captures ??= new CaptureManager(_renderer.D3DDevice, _renderer.D3DContext, _renderer.D2D);
-            _captures.Sync(_allWindows);
             _captures.SetFullRateWindows(_fullRateHwnds);
             ApplyPreviewScale();
             SyncWallpaper();
-            if (_pauseCapturesForFullscreen)
+            if (_useDwmThumbnails)
+            {
+                // Overview tiles use DWM live thumbnails: no per-window WGC sessions, frame pools
+                // or texture copies at all. Wallpaper capture + icon/snapshot helpers stay.
+                _captures.PauseAll();
+            }
+            else if (_pauseCapturesForFullscreen)
             {
                 // A fullscreen game/exclusive app was foreground when the overlay opened; show
                 // snapshot/icon previews instead of streaming all windows live.
+                _captures.Sync(_allWindows);
                 _captures.PauseAll();
             }
             else
             {
+                _captures.Sync(_allWindows);
                 _captures.RefreshAll();
                 _captures.ResetHeal();
                 _captures.Update();
@@ -2683,6 +2735,7 @@ internal sealed partial class OverlayForm : Form
             _captures.TrimCaches();
         }
         _renderer?.OnOverlayHidden();
+        ClearDwmThumbnails();
         Hide();
         if (completingTutorialClose) CompleteTutorialStep(TutorialStep.CloseOverlay);
         if (_tutorialReopenPending)
@@ -3606,6 +3659,7 @@ internal sealed partial class OverlayForm : Form
                 drilled ? null : _workspaces, connFrom, connTo, _tintFade,
                 drilled ? null : _ghosts, drilled ? null : GetBookmarkCards(), _hoverBookmarkSlot,
                 drilled ? null : _visibleWidgets, drilled ? -1 : _hoverWidget, _media);
+            SyncDwmThumbnails();
             _lastRenderTicks = _clock.ElapsedTicks;
             _renderDirty = false;
         }
@@ -4416,7 +4470,12 @@ internal sealed partial class OverlayForm : Form
             _media.Dispose();
             SystemTouchpadSettings.Restore();
             if (_foreHook != IntPtr.Zero) { NativeMethods.UnhookWinEvent(_foreHook); _foreHook = IntPtr.Zero; }
+            if (_objHook != IntPtr.Zero) { NativeMethods.UnhookWinEvent(_objHook); _objHook = IntPtr.Zero; }
+            if (_minHook != IntPtr.Zero) { NativeMethods.UnhookWinEvent(_minHook); _minHook = IntPtr.Zero; }
+            try { _wmEventTimer?.Stop(); _wmEventTimer?.Dispose(); } catch { }
             _hook?.Dispose();
+            try { _dwmThumbs?.Dispose(); } catch { }
+            _dwmThumbs = null;
             _captures?.Dispose();
             _renderer?.Dispose();
             if (_tray != null) { _tray.Visible = false; _tray.Dispose(); }

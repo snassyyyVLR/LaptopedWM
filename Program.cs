@@ -59,7 +59,7 @@ internal static class Program
         System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (_, e) =>
             { Log.Ex("UnobservedTask", e.Exception); e.SetObserved(); };
 
-        using (var overlay = new OverlayForm())
+        using (var overlay = new OverlayForm(Array.IndexOf(args, "--safe-start") >= 0))
         {
             _ = overlay.Handle;
             // Confirm to a waiting update helper that this build started: only once the overlay
@@ -104,6 +104,7 @@ internal static class Program
                 "--cycle-overview" => "cycle-overview",
                 "--status" => "status",
                 "--list-windows" => "list-windows",
+                "--uncloak-all" => "uncloak-all",
                 "--ping" => "ping",
                 _ => null,
             };

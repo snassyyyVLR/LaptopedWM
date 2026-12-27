@@ -336,6 +336,63 @@ internal sealed class Renderer : IDisposable
     public float? AlignmentGuideX { get; set; }
     public float? AlignmentGuideY { get; set; }
 
+    /// <summary>When true (default), overview tiles are rendered by DWM live thumbnails on top of
+    /// the renderer's card; the renderer draws the frame/placeholder/chrome and reports each
+    /// tile's inset preview rectangle through <see cref="ThumbnailTargets"/>.</summary>
+    public bool UseDwmThumbnails { get; set; } = true;
+
+    /// <summary>Tile preview rectangles for the DWM thumbnail host, recomputed on every Render()
+    /// from the final camera/lift/opacity state (client pixels of the overlay window).</summary>
+    public IReadOnlyList<DwmThumbnailHost.Target> ThumbnailTargets { get; private set; } =
+        Array.Empty<DwmThumbnailHost.Target>();
+
+    private void ComputeThumbnailTargets(Camera camera, IReadOnlyList<WindowItem> items, int selectedIndex,
+        float globalOpacity, float otherOpacity, float commitFade)
+    {
+        if (!UseDwmThumbnails)
+        {
+            ThumbnailTargets = Array.Empty<DwmThumbnailHost.Target>();
+            return;
+        }
+        var list = new List<DwmThumbnailHost.Target>(items.Count);
+        for (int i = 0; i < items.Count; i++)
+        {
+            WindowItem it = items[i];
+            // Cloaked/other-desktop and minimized windows have no usable live DWM thumbnail; the
+            // renderer's snapshot/icon fallback stays visible for them.
+            if (it.IsOtherDesktop || it.IsMinimized || it.Hwnd == IntPtr.Zero) continue;
+
+            float fade = Fade(it.Hwnd);
+            float opacity = (i == selectedIndex ? globalOpacity : otherOpacity) * fade * (1f - commitFade * 0.85f);
+            if (opacity <= 0.04f) continue;
+
+            float lift = i < _lifts.Length ? _lifts[i] : 1f;
+            float gx = it.WorldSize.X * (lift - 1f) * 0.5f;
+            float gy = it.WorldSize.Y * (lift - 1f) * 0.5f;
+            Vector2 tl = camera.WorldToScreen(it.WorldPos - new Vector2(gx, gy));
+            Vector2 br = camera.WorldToScreen(it.WorldPos + it.WorldSize + new Vector2(gx, gy));
+            float sw = br.X - tl.X, sh = br.Y - tl.Y;
+            if (sw < 60f || sh < 40f) continue;
+
+            // Keep the rounded card frame and the chrome header band (app icon, stack badge, close
+            // button) outside the thumbnail: DWM thumbnails draw above the destination's content.
+            bool chrome = sw >= 110f && sh >= 72f;
+            float side = chrome ? 6f : 2f;
+            float top = chrome ? 36f : side;
+            var dest = System.Drawing.Rectangle.FromLTRB(
+                (int)MathF.Ceiling(tl.X + side), (int)MathF.Ceiling(tl.Y + top),
+                (int)MathF.Floor(br.X - side), (int)MathF.Floor(br.Y - side));
+            dest.Intersect(new System.Drawing.Rectangle(0, 0, _width, _height));
+            if (dest.Width < 8 || dest.Height < 8) continue;
+
+            byte alpha = (byte)Math.Clamp((int)MathF.Round(opacity * 255f), 0, 255);
+            // Client-area-only: show the whole window (frame + title bar) like taskbar previews;
+            // the tile world size comes from the window's extended frame bounds.
+            list.Add(new DwmThumbnailHost.Target(it.Hwnd, dest, alpha, true, false));
+        }
+        ThumbnailTargets = list;
+    }
+
     public Func<WindowItem, ID2D1Bitmap?>? SnapshotProvider;
 
     private readonly List<(int slot, System.Drawing.RectangleF rect)> _bookmarkRects = new();
@@ -508,6 +565,7 @@ internal sealed class Renderer : IDisposable
 
             _d2d.Transform = camera.WorldMatrix;
             float otherOpacity = (1f - commitFade) * globalOpacity;
+            ComputeThumbnailTargets(camera, items, selectedIndex, globalOpacity, otherOpacity, commitFade);
 
             if (draw?.Strokes != null && (draw.Strokes.Count > 0 || draw.InProgress != null))
                 DrawStrokesWorld(draw.Strokes, draw.InProgress, camera.Zoom, otherOpacity);

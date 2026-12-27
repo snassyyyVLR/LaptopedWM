@@ -262,8 +262,58 @@ internal static class WindowScanner
         return sb.ToString();
     }
 
-    /// <summary>
-    /// Finds a top-level window for a saved bookmark, including windows on other virtual desktops
+    /// <summary>Raw top-level window record for the WM/workspace layer: unlike Scan(), keeps
+    /// windows cloaked by us or by Windows so workspace cloaking can be reconciled.</summary>
+    internal readonly record struct RawWindow(
+        IntPtr Hwnd, string Title, string Class, string ProcessName, int Pid,
+        bool Visible, bool IsToolWindow, bool IsAppWindow, int CloakedFlags, bool? OnCurrentDesktop);
+
+    /// <summary>Enumerates top-level application windows for workspace cloaking: keeps cloaked
+    /// windows, but still excludes shell surfaces (by class/process), tool windows, our own
+    /// process and untitled windows. Works with or without explorer running.</summary>
+    public static List<RawWindow> EnumerateTopLevel()
+    {
+        var results = new List<RawWindow>();
+        IntPtr shell = GetShellWindow();
+        int selfPid = Environment.ProcessId;
+        EnumWindows((hWnd, _) =>
+        {
+            if (hWnd == shell) return true;
+            int len = GetWindowTextLength(hWnd);
+            if (len == 0) return true;
+
+            long exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE).ToInt64();
+            bool toolWindow = (exStyle & WS_EX_TOOLWINDOW) != 0;
+            bool appWindow = (exStyle & WS_EX_APPWINDOW) != 0;
+            if (toolWindow && !appWindow) return true;
+
+            string cls = GetClass(hWnd);
+            if (ClassBlocklist.Contains(cls)) return true;
+
+            string title = GetTitle(hWnd, len);
+            if (string.IsNullOrWhiteSpace(title)) return true;
+
+            string proc = ProcessNameOf(hWnd);
+            if (ProcessBlocklist.Contains(proc)) return true;
+
+            GetWindowThreadProcessId(hWnd, out uint pid);
+            if ((int)pid == selfPid) return true;
+
+            bool visible = IsWindowVisible(hWnd);
+
+            int cloaked = 0;
+            DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int));
+
+            bool? onCurrent = null;
+            try { onCurrent = VirtualDesktop.IsWindowOnCurrentDesktop(hWnd); } catch { }
+
+            results.Add(new RawWindow(hWnd, title, cls, proc, (int)pid, visible, toolWindow, appWindow, cloaked, onCurrent));
+            return true;
+        }, IntPtr.Zero);
+        return results;
+    }
+
+    /// <summary>Finds a top-level window for a saved bookmark, including windows on other virtual desktops
     /// (they are cloaked, which the normal canvas scan filters out). Matches by exact title,
     /// executable path and app key; returns zero when nothing fits.
     /// </summary>

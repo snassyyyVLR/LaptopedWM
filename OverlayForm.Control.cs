@@ -20,10 +20,8 @@ internal sealed partial class OverlayForm
     // ("DISPLAY1"), in physical pixels. Folded into the overlay's top/bottom safe area.
     private readonly Dictionary<string, Rectangle> _dockRects = new(StringComparer.OrdinalIgnoreCase);
 
-    // Workspace registry/active id synced with the shell. The window cloaking itself is owned by
-    // the WM layer; until that lands, switching only updates state and emits workspace.changed.
-    private readonly List<(string Id, string Monitor, string Name)> _controlWorkspaces = new();
-    private string _activeWorkspace = "default";
+    // WM workspace layer: workspace registry + active id + real-window cloaking (DWMWA_CLOAK).
+    private WorkspaceCloakManager? _wmCloak;
 
     // Set by CloseOverlay/FinalizeCommit right before HideOverlay so overview.closed can report
     // which window received focus.
@@ -33,10 +31,19 @@ internal sealed partial class OverlayForm
     {
         try
         {
+            _wmCloak = new WorkspaceCloakManager();
+            int recovered = _wmCloak.RecoverAtStartup();
+            if (recovered > 0) Log.Write($"workspace-cloak: recovered {recovered} leftover cloaked window(s)");
+            if (_safeStart)
+            {
+                _wmCloak.DisableCloaking();
+                Log.Write("workspace-cloak: --safe-start, workspace cloaking disabled");
+            }
+
             _control = new ControlServer(ControlPipe.PipeName, DispatchControlCommand);
             _control.Start();
-            _controlTimer = new System.Windows.Forms.Timer { Interval = 1500 };
-            _controlTimer.Tick += (_, _) => ControlInventoryTick();
+            _controlTimer = new System.Windows.Forms.Timer { Interval = 1200 };
+            _controlTimer.Tick += (_, _) => ControlTick();
             _controlTimer.Start();
         }
         catch (Exception ex) { Log.Ex("ControlServer.Start", ex); }
@@ -45,9 +52,24 @@ internal sealed partial class OverlayForm
     private void DisposeControlChannel()
     {
         try { _controlTimer?.Stop(); _controlTimer?.Dispose(); } catch { }
+        try
+        {
+            int restored = _wmCloak?.UncloakAll() ?? 0;
+            if (restored > 0) Log.Write($"workspace-cloak: restored {restored} window(s) on exit");
+        }
+        catch (Exception ex) { Log.Ex("WorkspaceCloak.Dispose", ex); }
         try { _control?.Dispose(); } catch { }
         _control = null;
         _controlTimer = null;
+        _wmCloak = null;
+    }
+
+    /// <summary>Timer tick on the UI thread: reconcile workspace cloaking and, when a subscriber is
+    /// connected, emit windows.changed if the window inventory changed.</summary>
+    private void ControlTick()
+    {
+        try { _wmCloak?.Reconcile(); } catch (Exception ex) { Log.Ex("Control.Tick.Reconcile", ex); }
+        ControlInventoryTick();
     }
 
     /// <summary>Called on a pipe thread: ping is answered inline; everything else runs on the UI
@@ -132,10 +154,29 @@ internal sealed partial class OverlayForm
                 ApplyWorkspacesReport(req);
                 return null;
             case "switch-workspace":
-                SwitchWorkspace(JsonString(req["id"]));
-                return null;
+                {
+                    string id = JsonString(req["id"]).Trim();
+                    if (id.Length == 0) throw new InvalidOperationException("switch-workspace requires 'id'");
+                    if (_wmCloak != null) _wmCloak.SwitchWorkspace(id);
+                    BroadcastWorkspaceChanged();
+                    return null;
+                }
             case "assign-window":
-                return null; // accepted; per-window workspace assignment lands with the WM cloak layer
+                {
+                    long rawHwnd = JsonLong(req["hwnd"]);
+                    string ws = JsonString(req["workspace"]).Trim();
+                    if (rawHwnd == 0 || ws.Length == 0)
+                        throw new InvalidOperationException("assign-window requires 'hwnd' and 'workspace'");
+                    _wmCloak?.AssignWindow((IntPtr)rawHwnd, ws);
+                    BroadcastWorkspaceChanged();
+                    return null;
+                }
+            case "uncloak-all":
+                {
+                    int restored = _wmCloak?.UncloakAll() ?? 0;
+                    _wmCloak?.DisableCloaking();
+                    return new JsonObject { ["uncloaked"] = restored };
+                }
             default:
                 throw new InvalidOperationException($"unknown command '{cmd}'");
         }
@@ -147,10 +188,19 @@ internal sealed partial class OverlayForm
         {
             ["open"] = _open,
             ["selected"] = _selected,
-            ["workspace"] = _activeWorkspace,
+            ["workspace"] = _wmCloak?.ActiveWorkspace ?? "default",
+            ["cloaked"] = _wmCloak?.CloakedCount ?? 0,
+            ["cloaking"] = _wmCloak?.CloakingEnabled ?? true,
             ["protocol"] = ControlPipe.ProtocolVersion,
             ["version"] = typeof(OverlayForm).Assembly.GetName().Version?.ToString() ?? "",
         };
+        if (_wmCloak != null)
+        {
+            var ws = new JsonArray();
+            foreach (var w in _wmCloak.Workspaces)
+                ws.Add(new JsonObject { ["id"] = w.Id, ["monitor"] = w.Monitor, ["name"] = w.Name });
+            o["workspaces"] = ws;
+        }
         if (_overlayMonitorBounds != Rectangle.Empty)
         {
             o["monitor"] = MonitorDeviceNameFor(_overlayMonitorBounds);
@@ -181,6 +231,7 @@ internal sealed partial class OverlayForm
                 ["app"] = AppName(it.AppKey),
                 ["pid"] = WindowScanner.ProcessIdOf(it.Hwnd),
                 ["minimized"] = it.IsMinimized,
+                ["workspace"] = _wmCloak?.WorkspaceOf(it.Hwnd) ?? "",
             };
             if (NativeMethods.GetWindowRect(it.Hwnd, out NativeMethods.RECT wr))
                 entry["bounds"] = new JsonObject
@@ -234,37 +285,37 @@ internal sealed partial class OverlayForm
 
     private void ApplyWorkspacesReport(JsonObject req)
     {
+        var list = new List<WorkspaceCloakManager.WorkspaceInfo>();
         if (req["workspaces"] is JsonArray arr)
         {
-            _controlWorkspaces.Clear();
             foreach (var n in arr)
             {
                 if (n is not JsonObject w) continue;
                 string id = JsonString(w["id"]);
                 if (id.Length == 0) continue;
                 string name = JsonString(w["name"]);
-                _controlWorkspaces.Add((id, JsonString(w["monitor"]), name.Length > 0 ? name : id));
+                list.Add(new WorkspaceCloakManager.WorkspaceInfo(id, JsonString(w["monitor"]), name.Length > 0 ? name : id));
             }
         }
         string active = JsonString(req["active"]);
-        if (active.Length > 0) _activeWorkspace = active;
-        BroadcastWorkspaceChanged();
-    }
-
-    private void SwitchWorkspace(string id)
-    {
-        id = id.Trim();
-        if (id.Length == 0) throw new InvalidOperationException("switch-workspace requires 'id'");
-        _activeWorkspace = id;
+        _wmCloak?.SetWorkspaces(list, active.Length > 0 ? active : null);
         BroadcastWorkspaceChanged();
     }
 
     private void BroadcastWorkspaceChanged()
     {
         var arr = new JsonArray();
-        foreach (var w in _controlWorkspaces)
-            arr.Add(new JsonObject { ["id"] = w.Id, ["monitor"] = w.Monitor, ["name"] = w.Name });
-        BroadcastControl(new JsonObject { ["event"] = "workspace.changed", ["active"] = _activeWorkspace, ["workspaces"] = arr });
+        if (_wmCloak != null)
+        {
+            foreach (var w in _wmCloak.Workspaces)
+                arr.Add(new JsonObject { ["id"] = w.Id, ["monitor"] = w.Monitor, ["name"] = w.Name });
+        }
+        BroadcastControl(new JsonObject
+        {
+            ["event"] = "workspace.changed",
+            ["active"] = _wmCloak?.ActiveWorkspace ?? "default",
+            ["workspaces"] = arr,
+        });
     }
 
     private void BroadcastControl(JsonObject evt)
@@ -340,6 +391,12 @@ internal sealed partial class OverlayForm
     private static int JsonInt(JsonNode? node)
     {
         try { return node == null ? 0 : (int)Math.Round(node.GetValue<double>()); }
+        catch { return 0; }
+    }
+
+    private static long JsonLong(JsonNode? node)
+    {
+        try { return node == null ? 0 : (long)Math.Round(node.GetValue<double>()); }
         catch { return 0; }
     }
 
