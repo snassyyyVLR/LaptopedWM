@@ -112,6 +112,35 @@ internal sealed partial class OverlayForm
         if (idx < 0 || idx >= _items.Count) return;
         WindowItem it = _items[idx];
         _selected = idx;
+        if (it.IsOtherDesktop && !_committing)
+        {
+            // Preview from another desktop: switch there first, then focus that app in place like
+            // a normal preview click (animated re-zoom onto its tile, centred, with the real
+            // window replacing the preview).
+            IntPtr targetHwnd = it.Hwnd;
+            CompleteTutorialStep(TutorialStep.SwitchWindow);
+            try
+            {
+                if (VirtualDesktop.IsWindowOnCurrentDesktop(targetHwnd) == false)
+                {
+                    bool switched = VirtualDesktop.EnsureOnCurrentDesktop(targetHwnd);
+                    Log.Write($"focus desktop-switch target=0x{targetHwnd:X} switched={switched}");
+                    if (switched) Thread.Sleep(90);
+                }
+            }
+            catch (Exception ex) { Log.Ex("FocusTileInPlace.DesktopSwitch", ex); }
+            RefreshItems();
+            int ni = _items.FindIndex(i => !i.IsOtherDesktop && i.Hwnd == targetHwnd);
+            if (ni < 0)
+            {
+                try { ActivateVerified(targetHwnd); } catch { }
+                if (_items.Count > 0) _camera.FitAll(_items, animate: true);
+                _renderDirty = true;
+                return;
+            }
+            FocusTileInPlace(ni);
+            return;
+        }
         if (Drilled || it.IsOtherDesktop || it.IsMinimized || !IsPromotable(it) || _committing)
         {
             BeginCommitCore(idx);
@@ -180,9 +209,7 @@ internal sealed partial class OverlayForm
         if (root == Handle) { ClearCanvasRaised(); return; }
         if (WindowScanner.ProcessIdOf(root) == Environment.ProcessId) { ClearCanvasRaised(); return; }
 
-        int fgIdx = -1;
-        if (!_committing)
-            fgIdx = _items.FindIndex(i => i.Hwnd == root && !i.IsOtherDesktop && !i.IsMinimized);
+        int fgIdx = _items.FindIndex(i => i.Hwnd == root && !i.IsOtherDesktop && !i.IsMinimized);
         if (fgIdx < 0)
         {
             // Dialog / popup / window not on the canvas yet: show it above the canvas while it
@@ -193,6 +220,12 @@ internal sealed partial class OverlayForm
         ClearCanvasRaised();
 
         WindowItem it = _items[fgIdx];
+        if (_committing)
+        {
+            // A focus-in-place / desktop-switch animation is already running for this window.
+            _selected = fgIdx;
+            return;
+        }
         if (it.Hwnd == _promotedHwnd && fgIdx == _selected) return; // already shown in place
         if (_committing || Drilled || _opening || _camera.IsSettling || _mouseDown ||
             _tileDrag >= 0 || _tileResize >= 0 || _draw.Active || _editingPin != null ||
