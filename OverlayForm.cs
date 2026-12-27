@@ -50,6 +50,9 @@ internal sealed partial class OverlayForm : Form
     private float _commitElapsed;
     private const float CommitDuration = 0.2f;
     private IntPtr _commitTargetHwnd;
+    // Focus-in-place zoom animation: when it finishes the window is promoted in place and keeps
+    // the overview open (instead of hiding the overlay like a desktop commit).
+    private bool _commitKeepOpen;
 
     private bool _opening;
     private float _openElapsed;
@@ -79,6 +82,32 @@ internal sealed partial class OverlayForm : Form
     private int _snapTarget = -1;
 
     private int _hoverIndex = -1;
+    // "Other desktops" shelf group drag: dragging any tile in a desktop group moves the whole
+    // group and remembers its position (DesktopShelfStore).
+    private int _shelfDrag = -1;
+    private bool _shelfDragMoved;
+    private Point _shelfDragDownMouse;
+    private string _shelfDragDesktop = "";
+    private List<(WindowItem Item, Vector2 Pos)>? _shelfDragItems;
+
+    private void BeginShelfDrag(int hit, Point at)
+    {
+        WindowItem it = _items[hit];
+        _selected = hit;
+        _shelfDrag = hit;
+        _shelfDragMoved = false;
+        _shelfDragDownMouse = at;
+        _lastMouse = at;
+        _shelfDragDesktop = it.DesktopId?.ToString("N") ?? "";
+        _shelfDragItems = new List<(WindowItem, Vector2)>();
+        foreach (WindowItem m in _items)
+        {
+            if (!m.IsOtherDesktop) continue;
+            if ((m.DesktopId?.ToString("N") ?? "") != _shelfDragDesktop) continue;
+            _shelfDragItems.Add((m, m.WorldPos));
+        }
+        _renderDirty = true;
+    }
     private bool _hoverClose;
 
     private string? _drillApp;
@@ -162,6 +191,7 @@ internal sealed partial class OverlayForm : Form
 
     private static readonly Dictionary<string, Vector2> SavedPositions = LayoutStore.Load();
     private static readonly Dictionary<string, Vector2> SavedSizes = SizeStore.Load();
+    private static readonly Dictionary<string, Vector2> SavedShelfPositions = DesktopShelfStore.Load();
 
     private static readonly List<IntPtr> Mru = new();
     private readonly NativeMethods.WinEventDelegate _foreProc;
@@ -262,10 +292,20 @@ internal sealed partial class OverlayForm : Form
     private const float NudgeStep = 20f;
 
     private readonly bool _safeStart;
+    // Under LaptopedUI the WM is the desktop canvas: it opens on startup and never hides.
+    private readonly bool _alwaysOpen;
+    private System.Windows.Forms.Timer? _alwaysOpenTimer;
 
     public OverlayForm(bool safeStart = false)
     {
         _safeStart = safeStart;
+        _alwaysOpen = HostShell.IsLaptopedUiRunning();
+        if (_alwaysOpen)
+        {
+            _alwaysOpenTimer = new System.Windows.Forms.Timer { Interval = 400 };
+            _alwaysOpenTimer.Tick += (_, _) => EnsureAlwaysOpenCanvas();
+            _alwaysOpenTimer.Start();
+        }
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -598,6 +638,7 @@ internal sealed partial class OverlayForm : Form
             _widgetSaveDebounce.Flush();
             LayoutStore.Save(SavedPositions);
             SizeStore.Save(SavedSizes);
+            DesktopShelfStore.Save(SavedShelfPositions);
             PinStore.Save(_pins);
             DrawStore.Save(_strokes);
             SaveWorkspaces();
@@ -722,6 +763,10 @@ internal sealed partial class OverlayForm : Form
     private float _captureT;
     private float _warmup;
     private HashSet<IntPtr> _lastScanHwnds = new();
+    // Every window handle seen in any scan (current desktop and the other-desktop shelf), so a
+    // window that merely appears after a desktop switch or unminimize is not mistaken for a
+    // freshly opened one by AdoptNewWindows.
+    private readonly HashSet<IntPtr> _seenHwnds = new();
     private bool _pauseCapturesForFullscreen;
     private readonly HashSet<IntPtr> _fullRateHwnds = new();
     private Rectangle _overlayMonitorBounds = Rectangle.Empty;
@@ -764,6 +809,8 @@ internal sealed partial class OverlayForm : Form
         var raw = WindowScanner.Scan(Handle, sizeCache: SavedSizes);
         if (_closed.Count > 0) raw.RemoveAll(it => _closed.Contains(it.Hwnd));
         _lastScanHwnds = raw.Select(r => r.Hwnd).ToHashSet();
+        _seenHwnds.RemoveWhere(h => !NativeMethods.IsWindow(h));
+        foreach (WindowItem r in raw) _seenHwnds.Add(r.Hwnd);
         _allWindows = new List<WindowItem>(raw);
 
         if (_drillApp != null)
@@ -817,6 +864,7 @@ internal sealed partial class OverlayForm : Form
     {
         var result = new List<WindowItem>();
         if (otherRaw.Count == 0) return result;
+        foreach (WindowItem o in otherRaw) _seenHwnds.Add(o.Hwnd);
 
         var groups = otherRaw
             .GroupBy(it => it.DesktopId ?? Guid.Empty)
@@ -829,7 +877,7 @@ internal sealed partial class OverlayForm : Form
             })
             .ToList();
 
-        DesktopShelf.PlaceGroups(groups, _items);
+        DesktopShelf.PlaceGroups(groups, _items, SavedShelfPositions);
         foreach (var group in groups) result.AddRange(group);
         return result;
     }
@@ -1555,7 +1603,8 @@ internal sealed partial class OverlayForm : Form
                 "LaptopedWM could not launch it through the Windows shell.\n\n" + path);
             return;
         }
-        HideOverlay();
+        // The launched window is adopted into the canvas at its remembered canvas size (see
+        // RescanIfChanged/AdoptNewWindows); the WM stays open.
     }
 
     private void ShowWidgetMenu(Point p, Widget w)
@@ -2044,11 +2093,42 @@ internal sealed partial class OverlayForm : Form
     private void RescanIfChanged()
     {
         if (_committing || _tileDrag >= 0) return;
+        // Snapshot the remembered canvas sizes before Scan() overwrites them with a freshly
+        // opened window's default size.
+        Dictionary<string, Vector2> prevSizes = new(SavedSizes, StringComparer.Ordinal);
         var raw = WindowScanner.Scan(Handle, sizeCache: SavedSizes);
         if (_closed.Count > 0) raw.RemoveAll(it => _closed.Contains(it.Hwnd));
         var now = raw.Select(r => r.Hwnd).ToHashSet();
         if (now.SetEquals(_lastScanHwnds)) return;
+        AdoptNewWindows(raw, prevSizes);
         RefreshItems();
+    }
+
+    /// <summary>
+    /// A newly opened window inherits the size its app has on the canvas (the remembered tile
+    /// size) instead of opening at whatever default size the app picks, so it fits its canvas
+    /// window seamlessly. Launched stand-ins keep their own size handling.
+    /// </summary>
+    private void AdoptNewWindows(List<WindowItem> raw, Dictionary<string, Vector2> previousSizes)
+    {
+        foreach (WindowItem r in raw)
+        {
+            if (_lastScanHwnds.Contains(r.Hwnd) || _seenHwnds.Contains(r.Hwnd)) continue;
+            if (r.Hwnd == IntPtr.Zero || WindowScanner.ProcessIdOf(r.Hwnd) == Environment.ProcessId) continue;
+            bool launchStandIn = false;
+            foreach (LaunchingStandIn l in _launchingStandIns)
+                if (r.AppKey == l.Data.AppKey && !l.Before.Contains(r.Hwnd)) { launchStandIn = true; break; }
+            if (launchStandIn) continue;
+            if (!previousSizes.TryGetValue(r.AppKey, out Vector2 want)) continue;
+            if (want.X < 150f || want.Y < 120f) continue;
+            if (MathF.Abs(r.WorldSize.X - want.X) <= 2f && MathF.Abs(r.WorldSize.Y - want.Y) <= 2f) continue;
+            var (aw, ah) = WindowResizer.ResizeWindow(r.Hwnd, (int)MathF.Round(want.X), (int)MathF.Round(want.Y));
+            if (aw > 0 && ah > 0)
+            {
+                SavedSizes[r.AppKey] = new Vector2(aw, ah);
+                Log.Write($"adopt: hwnd=0x{r.Hwnd:X} app={r.AppKey} was={r.WorldSize.X:0}x{r.WorldSize.Y:0} -> {aw}x{ah}");
+            }
+        }
     }
 
     private void RefreshItems()
@@ -2186,10 +2266,15 @@ internal sealed partial class OverlayForm : Form
         if (Bounds != targetBounds) Bounds = targetBounds;
 
         _committing = false;
+        _commitKeepOpen = false;
         _commitElapsed = 0f;
         _commitTargetHwnd = IntPtr.Zero;
+        _promoteArmed = false;
         _bookmarkTargetHwnd = IntPtr.Zero;
         _tileDrag = -1;
+        _shelfDrag = -1;
+        _shelfDragMoved = false;
+        _shelfDragItems = null;
         _tileResize = -1;
         _tileResizeEdge = ResizeEdge.None;
         _tileResizeMoved = false;
@@ -2397,6 +2482,12 @@ internal sealed partial class OverlayForm : Form
 
     private void CloseOverlay(bool activateSelection)
     {
+        if (_alwaysOpen && _exitRequested == 0)
+        {
+            if (activateSelection && _selected >= 0 && _selected < _items.Count) FocusTileInPlace(_selected);
+            _renderDirty = true;
+            return;
+        }
         _savedZoom = _camera.Zoom;
         int idx = activateSelection ? _selected : -1;
         IntPtr hwnd = idx >= 0 && idx < _items.Count ? _items[idx].Hwnd : IntPtr.Zero;
@@ -2409,8 +2500,20 @@ internal sealed partial class OverlayForm : Form
 
     private void BeginCommit(int index)
     {
+        // Under LaptopedUI the canvas stays open: "switch to" focuses the window in place.
+        if (_alwaysOpen && _exitRequested == 0)
+        {
+            FocusTileInPlace(index);
+            return;
+        }
+        BeginCommitCore(index);
+    }
+
+    private void BeginCommitCore(int index)
+    {
         if (index < 0 || index >= _items.Count) return;
         CompleteTutorialStep(TutorialStep.SwitchWindow);
+        _commitKeepOpen = false;
         _selected = index;
         _savedZoom = _camera.Zoom;
         _committing = true;
@@ -2430,6 +2533,11 @@ internal sealed partial class OverlayForm : Form
     private void BeginCommitHwnd(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero) return;
+        if (_alwaysOpen && _exitRequested == 0)
+        {
+            int idx = _items.FindIndex(i => i.Hwnd == hwnd || i.StackHwnds.Contains(hwnd));
+            if (idx >= 0) { FocusTileInPlace(idx); return; }
+        }
         CompleteTutorialStep(TutorialStep.SwitchWindow);
         _savedZoom = _camera.Zoom;
         _commitTargetHwnd = hwnd;
@@ -2473,6 +2581,42 @@ internal sealed partial class OverlayForm : Form
         if (hwnd == IntPtr.Zero && _selected >= 0 && _selected < _items.Count)
             hwnd = _items[_selected].Hwnd;
         _commitTargetHwnd = IntPtr.Zero;
+        bool keepOpen = _commitKeepOpen;
+        _commitKeepOpen = false;
+        _committing = false;
+        _commitElapsed = 0f;
+
+        if (keepOpen)
+        {
+            // Focus in place: the camera tween framed the tile at the window's native size, so the
+            // real window can replace it exactly in place and take keyboard focus while the
+            // canvas stays open behind it.
+            if (hwnd != IntPtr.Zero)
+            {
+                BumpMru(hwnd);
+                int idx = _items.FindIndex(i => i.Hwnd == hwnd);
+                if (idx >= 0)
+                {
+                    WindowItem it = _items[idx];
+                    _selected = idx;
+                    if (_promotedHwnd != hwnd)
+                    {
+                        if (_promotedHwnd != IntPtr.Zero) DemotePromotedWindow(restore: true);
+                        if (IsPromotable(it))
+                        {
+                            _promoteZoomBaseline = _camera.Zoom;
+                            PromoteWindow(it, TileScreenCenter(it));
+                        }
+                    }
+                }
+                ActivateVerified(hwnd);
+                ClearHoverState();
+                UpdatePromotedKeyRouting();
+                Log.Write($"focus-in-place: hwnd=0x{hwnd:X}");
+            }
+            _renderDirty = true;
+            return;
+        }
 
         if (hwnd != IntPtr.Zero) { BumpMru(hwnd); ActivateVerified(hwnd); }
         _controlActivatedHwnd = hwnd;
@@ -2554,6 +2698,31 @@ internal sealed partial class OverlayForm : Form
         _safeTopPx = top;
         _safeBottomPx = bottom;
         _renderer.SetSafeArea(top, bottom);
+        ApplyTopExclusionRegion(top);
+    }
+
+    private int _regionTopInset = -1;
+
+    /// <summary>Keeps the always-open desktop canvas from covering the shell's top bar (e.g. the
+    /// LaptopedUI toolbar, which reserves the top of the work area): the overlay window's region
+    /// starts below the top inset so the bar stays visible and clickable.</summary>
+    private void ApplyTopExclusionRegion(float topInset)
+    {
+        if (!IsHandleCreated) return;
+        int inset = (int)MathF.Round(MathF.Max(0f, topInset));
+        if (inset == _regionTopInset) return;
+        _regionTopInset = inset;
+        if (inset <= 0)
+        {
+            NativeMethods.SetWindowRgn(Handle, IntPtr.Zero, true);
+            return;
+        }
+        int w = Math.Max(1, ClientSize.Width), h = Math.Max(1, ClientSize.Height);
+        if (inset >= h) inset = 0;
+        if (inset <= 0) { NativeMethods.SetWindowRgn(Handle, IntPtr.Zero, true); return; }
+        IntPtr rgn = NativeMethods.CreateRectRgn(0, inset, w, h);
+        if (rgn == IntPtr.Zero) return;
+        if (NativeMethods.SetWindowRgn(Handle, rgn, true) == 0) NativeMethods.DeleteObject(rgn);
     }
 
     private static void ResumeWallpaperEngine(IntPtr weWindow)
@@ -2684,8 +2853,32 @@ internal sealed partial class OverlayForm : Form
         _settings.Show(this);
     }
 
+    private void EnsureAlwaysOpenCanvas()
+    {
+        if (!_alwaysOpen || _exitRequested != 0 || _open || _committing) return;
+        if (_settings != null && !_settings.IsDisposed) return;
+        ShowCanvas(NativeMethods.GetForegroundWindow());
+    }
+
     private void HideOverlay()
     {
+        if (_alwaysOpen && _exitRequested == 0)
+        {
+            // LaptopedWM is the desktop under LaptopedUI: requests to close (Esc, commit,
+            // quick-launch, shell close-overview) return to the canvas instead of hiding it.
+            _committing = false;
+            _commitKeepOpen = false;
+            _commitElapsed = 0f;
+            _promotedKeepOnHide = false;
+            _editingPin = null;
+            _connectMode = false;
+            _connectFromIdx = -1;
+            _showCheatsheet = false;
+            _draw.Active = false;
+            _drawing = null;
+            _renderDirty = true;
+            return;
+        }
         bool wasOpenForControl = _open;
         StopSwipeSwitching();
         CancelPanMomentum();
@@ -2721,6 +2914,9 @@ internal sealed partial class OverlayForm : Form
         _tileResize = -1;
         _tileResizeEdge = ResizeEdge.None;
         _tileResizeMoved = false;
+        _shelfDrag = -1;
+        _shelfDragMoved = false;
+        _shelfDragItems = null;
         _standInDrag = -1;
         _standInDragged = false;
         _hoverStandIn = -1;
@@ -2761,6 +2957,7 @@ internal sealed partial class OverlayForm : Form
         _widgetSaveDebounce.Flush();
         LayoutStore.Save(SavedPositions);
         SizeStore.Save(SavedSizes);
+        DesktopShelfStore.Save(SavedShelfPositions);
         PinStore.Save(_pins);
         DrawStore.Save(_strokes);
         SaveWorkspaces();
@@ -3304,12 +3501,12 @@ internal sealed partial class OverlayForm : Form
             case "overview": ToggleOverview(); break;
             case "home": ToggleHome(); break;
             case "focus_fill":
-                if (_selected >= 0) _camera.FocusFill(_items[_selected], 0.28f);
+                if (_selected >= 0) { _camera.FocusFill(_items[_selected], 0.28f); ArmPromotion(); }
                 break;
             case "center":
                 if (_selected >= 0) _camera.CenterOn(_items[_selected].WorldCenter);
                 break;
-            case "zoom_in": _camera.ZoomStep(1.18f); break;
+            case "zoom_in": _camera.ZoomStep(1.18f); ArmPromotion(); break;
             case "zoom_out": _camera.ZoomStep(1f / 1.18f); break;
             case "zoom_reset": _camera.ResetZoom(); break;
             case "rearrange": RearrangeAll(); break;
@@ -3692,6 +3889,24 @@ internal sealed partial class OverlayForm : Form
         if (finalizeCommit) FinalizeCommit();
     }
 
+    /// <summary>The pointer left the overlay (moved onto a real window above it or off-screen):
+    /// drop the hover state so tiles under the pointer position do not keep lifting/pulsating.</summary>
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        ClearHoverState();
+    }
+
+    private void ClearHoverState()
+    {
+        if (_hoverIndex != -1 || _hoverClose)
+        {
+            _hoverIndex = -1;
+            _hoverClose = false;
+            _renderDirty = true;
+        }
+    }
+
     protected override void OnActivated(EventArgs e)
     {
         base.OnActivated(e);
@@ -3831,7 +4046,12 @@ internal sealed partial class OverlayForm : Form
         {
             if (TryBeginTileResize(e.Location)) return;
             int hit = HitTest(e.Location);
-            if (hit >= 0 && !Drilled && !_items[hit].IsOtherDesktop)
+            if (hit >= 0 && !Drilled && _items[hit].IsOtherDesktop)
+            {
+                BeginShelfDrag(hit, e.Location);
+                return;
+            }
+            if (hit >= 0 && !Drilled)
             {
                 BeginTileDrag(hit, shift, clickable: true, middle: false, at: e.Location);
                 return;
@@ -4014,6 +4234,21 @@ internal sealed partial class OverlayForm : Form
         if (_draw.Active) { HandleDrawMove(e); return; }
 
         if (_connectMode) { _lastMouse = e.Location; Invalidate(); return; }
+
+        if (_shelfDrag >= 0)
+        {
+            int dx = e.X - _shelfDragDownMouse.X, dy = e.Y - _shelfDragDownMouse.Y;
+            if (!_shelfDragMoved && Math.Abs(dx) + Math.Abs(dy) > DragThreshold) _shelfDragMoved = true;
+            if (_shelfDragMoved && _shelfDragItems != null)
+            {
+                Vector2 delta = _camera.ScreenToWorld(new Vector2(e.X, e.Y)) -
+                                _camera.ScreenToWorld(new Vector2(_shelfDragDownMouse.X, _shelfDragDownMouse.Y));
+                foreach (var (item, startPos) in _shelfDragItems) item.WorldPos = startPos + delta;
+                _renderDirty = true;
+            }
+            _lastMouse = e.Location;
+            return;
+        }
 
         if (_widgetResizeDrag && _resizingWidgetId != null)
         {
@@ -4212,6 +4447,38 @@ internal sealed partial class OverlayForm : Form
                     _connectMode = false; _connectFromIdx = -1;
                 }
             }
+            return;
+        }
+
+        if (_shelfDrag >= 0)
+        {
+            int idx = _shelfDrag;
+            bool moved = _shelfDragMoved;
+            _shelfDrag = -1;
+            _shelfDragMoved = false;
+            if (moved)
+            {
+                if (_shelfDragItems != null && _shelfDragItems.Count > 0)
+                {
+                    float minX = float.MaxValue, minY = float.MaxValue;
+                    foreach (var (item, _) in _shelfDragItems)
+                    {
+                        minX = MathF.Min(minX, item.WorldPos.X);
+                        minY = MathF.Min(minY, item.WorldPos.Y);
+                    }
+                    if (_shelfDragDesktop.Length > 0 && float.IsFinite(minX) && float.IsFinite(minY))
+                    {
+                        SavedShelfPositions[_shelfDragDesktop] = new Vector2(minX, minY);
+                        DesktopShelfStore.Save(SavedShelfPositions);
+                    }
+                }
+                _renderDirty = true;
+            }
+            else if (idx >= 0 && idx < _items.Count)
+            {
+                FocusTileInPlace(idx);
+            }
+            _shelfDragItems = null;
             return;
         }
 
@@ -4487,6 +4754,7 @@ internal sealed partial class OverlayForm : Form
             _widgetSaveDebounce.Dispose();
             LayoutStore.Save(SavedPositions);
             SizeStore.Save(SavedSizes);
+            DesktopShelfStore.Save(SavedShelfPositions);
             PinStore.Save(_pins);
             DrawStore.Save(_strokes);
             WidgetStore.Save(_widgets);

@@ -266,6 +266,7 @@ internal sealed partial class OverlayForm
                 // Ctrl+wheel (or plain wheel when WheelZooms) always zooms at the cursor.
                 float factor = MathF.Pow(WheelZoomBase, (delta / 120f) * zoomSpeed / 100f);
                 _camera.ZoomAt(new Vector2(client.X, client.Y), factor);
+                if (factor > 1.0001f) ArmPromotion();
                 CancelPanMomentum();
                 TouchpadDebug.WriteZoom($"wheel zoom delta={delta} ctrl={ctrl} factor={factor:0.####} at=({client.X},{client.Y})");
                 return true;
@@ -407,6 +408,7 @@ internal sealed partial class OverlayForm
             Vector2 a = ResolveZoomAnchor(anchor);
             TouchpadDebug.WriteZoom($"zoom anchor=({anchor.X:0.#},{anchor.Y:0.#})->({a.X:0.#},{a.Y:0.#}) scale={scale:0.####} factor={factor:0.####}");
             _camera.ZoomAt(a, factor);
+            if (factor > 1.0001f) ArmPromotion();
             CancelPanMomentum();
         }
         catch (Exception ex) { Log.Ex("OnTouchpadZoom", ex); }

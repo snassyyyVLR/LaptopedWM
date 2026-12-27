@@ -9,7 +9,7 @@ Pick one, zoom in, rearrange, annotate, or park it for later.
 
 [![Download for Windows](https://img.shields.io/badge/Download-Windows%20installer-2f81f7?style=for-the-badge)](https://github.com/snassyyyVLR/LaptopedWM/releases/latest)
 
-Windows 10/11 · Free · Open source · Fork of [PrinceWM](https://github.com/Ravestars/PrinceWM)
+Windows 10/11 · Free · Open source
 
 ## Before you install
 
@@ -22,8 +22,9 @@ Windows 10/11 · Free · Open source · Fork of [PrinceWM](https://github.com/Ra
 - **It asks before changing touchpad settings.** On first run you choose whether LaptopedWM may
   temporarily turn off Windows' three-finger slide and four-finger tap while it runs. Your
   original settings are saved and restored when it exits. Decline and it leaves Windows alone.
-- **It is a fork of PrinceWM**, with laptop/touchpad features inspired by
-  [driftwm](https://github.com/malbiruk/driftwm).
+- **Idea credit:** the canvas window-switcher/sidebar concept comes from
+  [PrinceWM](https://github.com/Ravestars/PrinceWM); LaptopedWM is an independent codebase. Laptop and
+  touchpad features are inspired by [driftwm](https://github.com/malbiruk/driftwm).
 
 ## What it does
 
@@ -157,7 +158,7 @@ Measured on a 1920×1080 laptop with the overlay open and several live windows:
   ```powershell
   dotnet build LaptopedWM.csproj -c Release
   dotnet test Tests\LaptopedWM.Tests.csproj -c Release
-  .\scripts\release.ps1 -Version 1.11.0
+  .\scripts\release.ps1 -Version 1.12.0
   ```
 
   The release script publishes a self-contained single-file win-x64 exe, optionally code-signs
@@ -170,7 +171,7 @@ Measured on a 1920×1080 laptop with the overlay open and several live windows:
 
 ## Credits & license
 
-- Forked from [Ravestars/PrinceWM](https://github.com/Ravestars/PrinceWM) (MIT).
+- Canvas window-switcher and sidebar concept from [Ravestars/PrinceWM](https://github.com/Ravestars/PrinceWM) (credit for the idea and sidebar); the LaptopedWM code is its own.
 - Trackpad and navigation inspiration from [malbiruk/driftwm](https://github.com/malbiruk/driftwm)
   (GPL-3.0-or-later; no driftwm source code is included here).
 - Precision Touchpad Raw Input frame parsing and three-finger swipe recognition adapted from

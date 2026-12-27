@@ -355,13 +355,25 @@ internal sealed class Renderer : IDisposable
         Array.Empty<DwmThumbnailHost.Target>();
 
     private void ComputeThumbnailTargets(Camera camera, IReadOnlyList<WindowItem> items, int selectedIndex,
-        float globalOpacity, float otherOpacity, float commitFade)
+        float globalOpacity, float otherOpacity, float commitFade,
+        IReadOnlyList<BookmarkCard>? bookmarkCards)
     {
         if (!UseDwmThumbnails)
         {
             ThumbnailTargets = Array.Empty<DwmThumbnailHost.Target>();
             _thumbnailed.Clear();
             return;
+        }
+        // DWM thumbnails are composited above the overlay's own D2D content, so a tile whose
+        // preview intersects the bookmark bar would cover it. Those tiles fall back to the
+        // regular in-surface preview path, which draws under the bar.
+        System.Drawing.RectangleF bookmarkBar = System.Drawing.RectangleF.Empty;
+        if (bookmarkCards != null)
+        {
+            const float cardW = 156f, cardH = 96f, gap = 12f;
+            int n = bookmarkCards.Count + 1; // plus the add-bookmark card
+            bookmarkBar = new System.Drawing.RectangleF(22f, _safeTop + 54f,
+                n * cardW + (n - 1) * gap, cardH);
         }
         var list = new List<DwmThumbnailHost.Target>(items.Count);
         _thumbnailed.Clear();
@@ -396,6 +408,9 @@ internal sealed class Renderer : IDisposable
                 (int)MathF.Ceiling(tl.X + side), (int)MathF.Ceiling(tl.Y + side),
                 (int)MathF.Floor(br.X - side), (int)MathF.Floor(br.Y - side));
             if (dest.Width < 8 || dest.Height < 8) continue;
+            if (bookmarkBar.Width > 0 &&
+                new System.Drawing.RectangleF(dest.X, dest.Y, dest.Width, dest.Height).IntersectsWith(bookmarkBar))
+                continue;
             // Do NOT clip the destination rect to the screen: DWM scales the whole source window
             // into whatever rect it is given, so shrinking it to the visible part squeezed a tile
             // that sat past the screen edge instead of letting it run off cleanly. The full rect is
@@ -617,7 +632,7 @@ internal sealed class Renderer : IDisposable
 
             _d2d.Transform = camera.WorldMatrix;
             float otherOpacity = (1f - commitFade) * globalOpacity;
-            ComputeThumbnailTargets(camera, items, selectedIndex, globalOpacity, otherOpacity, commitFade);
+            ComputeThumbnailTargets(camera, items, selectedIndex, globalOpacity, otherOpacity, commitFade, bookmarkCards);
 
             if (draw?.Strokes != null && (draw.Strokes.Count > 0 || draw.InProgress != null))
                 DrawStrokesWorld(draw.Strokes, draw.InProgress, camera.Zoom, otherOpacity);
@@ -1515,7 +1530,8 @@ internal sealed class Renderer : IDisposable
         if (_lifts.Length != items.Count) _lifts = new float[items.Count];
         dt = Math.Clamp(dt, 0f, 0.05f);
         float hoverScale = 1f + _theme.HoverLift / 1000f;
-        const float stiffness = 320f, damping = 17f;
+        // Critically damped: an underdamped spring made the hover lift bounce/oscillate visibly.
+        const float stiffness = 340f, damping = 37f;
         _hoverAnimating = false;
 
         _liveSpringKeys.Clear();

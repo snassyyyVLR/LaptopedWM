@@ -30,9 +30,20 @@ internal sealed partial class OverlayForm
     // Alt+Tab on a large window (whose focus zoom is already >= 0.8) does not pop the real window
     // up by itself.
     private float _promoteZoomBaseline;
+    // Zoom-in promotion is armed by an explicit zoom-in action, so a window that was restored by
+    // clicking the canvas does not pop straight back over the canvas while the zoom stays high.
+    private bool _promoteArmed;
+    // A foreground window that is not a canvas tile (dialog/popup) is lifted above the always-open
+    // canvas while it has focus; remembered so its topmost flag can be removed afterwards.
+    private IntPtr _canvasRaisedHwnd;
 
     private const float PromoteZoomMin = 0.80f;
     private const float PromoteMoveTolerance = 4f;
+
+    private void ArmPromotion()
+    {
+        if (_open && !_committing) _promoteArmed = true;
+    }
 
     /// <summary>Runs every frame before rendering: promotes the selected tile's real window once
     /// the canvas is zoomed in on it and at rest, keeps it only while nothing moves, and demotes it
@@ -41,6 +52,7 @@ internal sealed partial class OverlayForm
     private void UpdatePromotedWindow()
     {
         UpdatePromotedKeyRouting();
+        AlwaysOpenFollowForeground();
         if (!_open || _items.Count == 0 || _committing)
         {
             if (!_committing) DemotePromotedWindow(restore: true);
@@ -55,7 +67,8 @@ internal sealed partial class OverlayForm
             // promote/demote every frame (windows flashing in and out).
             bool stillValid = current != null && current.Hwnd == _promotedHwnd && !Drilled && !_opening &&
                               !_camera.IsSettling && !_mouseDown && _tileDrag < 0 && _tileResize < 0 &&
-                              !_draw.Active && _editingPin == null && _settings == null && IsPromotable(current!);
+                              !_draw.Active && _editingPin == null && _settings == null &&
+                              IsPromotable(current!, allowPromotedMaximized: true);
             if (stillValid)
             {
                 Vector2 center = TileScreenCenter(current!);
@@ -74,13 +87,14 @@ internal sealed partial class OverlayForm
 
         WindowItem it = _items[_selected];
         // Zoomed in beyond the opening zoom (so opening the canvas on a large window does not
-        // promote by itself) and at least PromoteZoomMin.
+        // promote by itself), at least PromoteZoomMin, and armed by a zoom-in action.
         float minZoom = MathF.Max(PromoteZoomMin, _promoteZoomBaseline * 1.06f);
-        if (_camera.Zoom < minZoom || !IsPromotable(it)) return;
+        if (!_promoteArmed || _camera.Zoom < minZoom || !IsPromotable(it)) return;
 
         var view = new Rectangle(0, 0, Math.Max(1, ClientSize.Width), Math.Max(1, ClientSize.Height));
         Vector2 c = TileScreenCenter(it);
         if (c.X < 0 || c.Y < 0 || c.X > view.Width || c.Y > view.Height) return; // tile off-screen
+        _promoteArmed = false;
         PromoteWindow(it, c);
     }
 
@@ -99,63 +113,160 @@ internal sealed partial class OverlayForm
         _selected = idx;
         if (Drilled || it.IsOtherDesktop || it.IsMinimized || !IsPromotable(it) || _committing)
         {
-            BeginCommit(idx);
+            BeginCommitCore(idx);
             return;
         }
-        // Promotion needs the canvas at rest; finish an open/settle animation immediately so the
-        // next UpdatePromotedWindow does not demote the just-promoted window.
-        if (_opening || _camera.IsSettling)
-        {
-            _opening = false;
-            _camera.SnapTo(_camera.TargetCenter, _camera.TargetZoom);
-        }
-        if (_promotedHwnd != IntPtr.Zero && _promotedHwnd != it.Hwnd)
-            DemotePromotedWindow(restore: true);
-        if (_promotedHwnd != it.Hwnd)
-            PromoteWindow(it, TileScreenCenter(it));
         if (_promotedHwnd == it.Hwnd)
         {
             _promotedKeepOnHide = false;
+            ClearHoverState();
             ActivateVerified(it.Hwnd);
-            Log.Write($"focus-in-place: hwnd=0x{it.Hwnd:X}");
+            UpdatePromotedKeyRouting();
+            _renderDirty = true;
+            return;
         }
-        UpdatePromotedKeyRouting();
+        // Smooth hand-off: zoom/pan the camera so the tile ends up exactly the size the real
+        // window will occupy, then FinalizeCommit promotes the real window in place (canvas stays
+        // open behind it) and hands over keyboard focus.
+        CompleteTutorialStep(TutorialStep.SwitchWindow);
+        if (_promotedHwnd != IntPtr.Zero) DemotePromotedWindow(restore: true);
+        _savedZoom = _camera.Zoom;
+        _commitKeepOpen = true;
+        _commitTargetHwnd = it.Hwnd;
+        _committing = true;
+        _commitElapsed = 0f;
+        _promoteArmed = false;
+        if (TryFramePerfect(it, out Vector2 center, out float zoom))
+            _camera.TweenTo(center, zoom, CommitDuration, easeOut: true);
+        else
+            _camera.FocusFill(it, CommitDuration);
         _renderDirty = true;
     }
 
     /// <summary>
-    /// Nav keys (Esc/Enter/arrows) are only overlay shortcuts while the overlay itself has focus.
-    /// Once a promoted real window owns the foreground (clicking it or FocusTileInPlace) they pass
-    /// through to the app so typing/Enter/Esc in the app no longer commits or moves the overlay.
+    /// Nav keys (Esc/Enter/arrows) are only overlay shortcuts while the overlay canvas itself has
+    /// focus. Any other foreground window — a promoted app, a newly opened app, a dialog, our
+    /// settings form or a context menu — receives Enter/Esc/arrows itself.
     /// </summary>
     private void UpdatePromotedKeyRouting(IntPtr foregroundRoot = default)
     {
         if (_hook == null) return;
-        bool pass = false;
-        if (_promotedHwnd != IntPtr.Zero)
-        {
-            IntPtr fg = foregroundRoot != IntPtr.Zero ? foregroundRoot : NativeMethods.GetForegroundWindow();
-            if (fg != IntPtr.Zero && fg != Handle)
-            {
-                if (fg == _promotedHwnd || NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT) == _promotedHwnd)
-                    pass = true;
-                else
-                {
-                    int fgPid = WindowScanner.ProcessIdOf(fg);
-                    pass = fgPid != 0 && fgPid == WindowScanner.ProcessIdOf(_promotedHwnd);
-                }
-            }
-        }
-        _hook.NavKeysPassThrough = pass;
+        IntPtr fg = foregroundRoot != IntPtr.Zero ? foregroundRoot : NativeMethods.GetForegroundWindow();
+        _hook.NavKeysPassThrough = fg != IntPtr.Zero && fg != Handle;
     }
 
-    private bool IsPromotable(WindowItem it)
+    /// <summary>
+    /// Always-open desktop (LaptopedUI): whenever another app activates one of its windows (links
+    /// opened from Discord to the browser, Explorer windows, etc.) that window is brought into
+    /// view over its canvas tile, because the canvas overlay would otherwise stay on top of it.
+    /// Foreground dialogs/popups that are not canvas tiles are lifted above the canvas while they
+    /// have focus and released again once focus moves on.
+    /// </summary>
+    private void AlwaysOpenFollowForeground()
+    {
+        if (!_open || !_alwaysOpen || _exitRequested != 0) { ClearCanvasRaised(); return; }
+        IntPtr fg = NativeMethods.GetForegroundWindow();
+        if (fg == IntPtr.Zero || fg == Handle)
+        {
+            ClearCanvasRaised();
+            return;
+        }
+        IntPtr root = NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT);
+        if (root == IntPtr.Zero) root = fg;
+        if (root == Handle) { ClearCanvasRaised(); return; }
+        if (WindowScanner.ProcessIdOf(root) == Environment.ProcessId) { ClearCanvasRaised(); return; }
+
+        int fgIdx = -1;
+        if (!_committing)
+            fgIdx = _items.FindIndex(i => i.Hwnd == root && !i.IsOtherDesktop && !i.IsMinimized);
+        if (fgIdx < 0)
+        {
+            // Dialog / popup / window not on the canvas yet: show it above the canvas while it
+            // owns the foreground.
+            EnsureForegroundWindowAboveCanvas(root);
+            return;
+        }
+        ClearCanvasRaised();
+
+        WindowItem it = _items[fgIdx];
+        if (it.Hwnd == _promotedHwnd && fgIdx == _selected) return; // already shown in place
+        if (_committing || Drilled || _opening || _camera.IsSettling || _mouseDown ||
+            _tileDrag >= 0 || _tileResize >= 0 || _draw.Active || _editingPin != null ||
+            _settings != null || _showCheatsheet)
+            return;
+        if (_promotedHwnd != IntPtr.Zero && _promotedHwnd != it.Hwnd)
+            DemotePromotedWindow(restore: true);
+        _selected = fgIdx;
+        if (!IsPromotable(it)) { _renderDirty = true; return; }
+        // Bring the tile the app switched to into the middle of the canvas and show the real
+        // window over it (centred, native size).
+        _camera.SnapTo(it.WorldCenter, _camera.Zoom);
+        _promoteZoomBaseline = _camera.Zoom;
+        PromoteWindow(it, TileScreenCenter(it));
+        UpdatePromotedKeyRouting();
+        _renderDirty = true;
+        Log.Write($"follow-foreground: hwnd=0x{it.Hwnd:X}");
+    }
+
+    private void EnsureForegroundWindowAboveCanvas(IntPtr root)
+    {
+        if (root == IntPtr.Zero || root == Handle) { ClearCanvasRaised(); return; }
+        string cls = NativeMethods.WindowClass(root);
+        if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or
+            "MultitaskingViewFrame" or "Windows.UI.Core.CoreWindow" or "Tauri Window")
+        {
+            ClearCanvasRaised();
+            return;
+        }
+        string proc = WindowScanner.ProcessNameForWindow(root);
+        if (proc is "seelen-ui")
+        {
+            ClearCanvasRaised();
+            return;
+        }
+        if (_canvasRaisedHwnd == root) return;
+        ClearCanvasRaised();
+        try
+        {
+            long ex = NativeMethods.GetWindowLongPtr(root, NativeMethods.GWL_EXSTYLE).ToInt64();
+            if ((ex & NativeMethods.WS_EX_TOPMOST) != 0) return; // already above us
+            NativeMethods.SetWindowPos(root, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+            _canvasRaisedHwnd = root;
+        }
+        catch { }
+    }
+
+    private void ClearCanvasRaised()
+    {
+        if (_canvasRaisedHwnd == IntPtr.Zero) return;
+        IntPtr h = _canvasRaisedHwnd;
+        _canvasRaisedHwnd = IntPtr.Zero;
+        try
+        {
+            if (NativeMethods.IsWindow(h))
+                NativeMethods.SetWindowPos(h, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0,
+                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        }
+        catch { }
+    }
+
+    private bool IsPromotable(WindowItem it, bool allowPromotedMaximized = false)
     {
         if (it.Hwnd == IntPtr.Zero || it.IsOtherDesktop || it.IsMinimized) return false;
         if (!NativeMethods.IsWindow(it.Hwnd)) return false;
         if (NativeMethods.IsIconic(it.Hwnd)) return false;
         if (WindowScanner.ProcessIdOf(it.Hwnd) == Environment.ProcessId) return false;
-        try { if (IsFullscreenWindow(it.Hwnd)) return false; } catch { }
+        try
+        {
+            // A promoted window that the user maximized stays promoted (maximizing a monitor-
+            // covering window otherwise looks like "fullscreen" and used to demote it). Borderless
+            // fullscreen windows are still rejected, and a maximized window still covers the
+            // overlay so the WM stays open behind it.
+            bool promotedMaximized = allowPromotedMaximized && it.Hwnd == _promotedHwnd && NativeMethods.IsZoomed(it.Hwnd);
+            if (IsFullscreenWindow(it.Hwnd) && !promotedMaximized) return false;
+        }
+        catch { }
         int cloaked = 0;
         NativeMethods.DwmGetWindowAttribute(it.Hwnd, NativeMethods.DWMWA_CLOAKED, out cloaked, sizeof(int));
         if (cloaked != 0) return false; // hidden workspace / other virtual desktop

@@ -20,7 +20,7 @@ internal static class DesktopShelf
     }
 
     public static void PlaceGroups(IReadOnlyList<IReadOnlyList<WindowItem>> groups,
-        IReadOnlyList<WindowItem> current)
+        IReadOnlyList<WindowItem> current, IReadOnlyDictionary<string, Vector2>? savedPositions = null)
     {
         float baseX = 0f, baseY = 0f;
         if (current.Count > 0)
@@ -40,20 +40,27 @@ internal static class DesktopShelf
         {
             int n = group.Count;
             if (n == 0) continue;
+            string desktopKey = group[0].DesktopId?.ToString("N") ?? "";
+            float groupX = cursorX, groupY = baseY;
+            if (desktopKey.Length > 0 && savedPositions != null && savedPositions.TryGetValue(desktopKey, out Vector2 saved))
+            {
+                groupX = saved.X;
+                groupY = saved.Y;
+            }
             int cols = n <= 1 ? 1 : n <= 4 ? 2 : 3;
             int rows = (n + cols - 1) / cols;
             float[] rowHeights = new float[rows];
             for (int i = 0; i < n; i++)
                 rowHeights[i / cols] = MathF.Max(rowHeights[i / cols], group[i].WorldSize.Y);
 
-            float rowY = baseY;
+            float rowY = groupY;
             for (int r = 0; r < rows; r++)
             {
                 for (int c = 0; c < cols; c++)
                 {
                     int i = r * cols + c;
                     if (i >= n) break;
-                    group[i].WorldPos = new Vector2(cursorX + c * (TileWidth + Gap), rowY);
+                    group[i].WorldPos = new Vector2(groupX + c * (TileWidth + Gap), rowY);
                 }
                 rowY += rowHeights[r] + Gap;
             }
