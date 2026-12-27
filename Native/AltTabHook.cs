@@ -68,6 +68,13 @@ internal sealed class AltTabHook : IDisposable
     public bool OverlayOpen { get => _overlayOpen; set => _overlayOpen = value; }
 
     /// <summary>
+    /// True while a promoted real app window has keyboard focus (overlay open behind it): Esc,
+    /// Enter and the arrow keys must reach that app instead of driving the hidden-behind overlay.
+    /// </summary>
+    private volatile bool _navKeysPassThrough;
+    public bool NavKeysPassThrough { get => _navKeysPassThrough; set => _navKeysPassThrough = value; }
+
+    /// <summary>
     /// When true, touchpad-style injected shortcuts (Win+Tab, Win+D, Win+Ctrl+Arrow) raise the
     /// Overview/HomeToggle/FocusNearest events instead of driving the native shell UI.
     /// </summary>
@@ -329,8 +336,9 @@ internal sealed class AltTabHook : IDisposable
             }
 
             // 5. Overlay navigation keys (Escape/Enter/arrows). Repeats are passed through as
-            //    before (existing behaviour of the navigation layer).
-            if (OverlayOpen)
+            //    before (existing behaviour of the navigation layer). While a promoted app window
+            //    is focused, these keys belong to the app and pass through untouched.
+            if (OverlayOpen && !NavKeysPassThrough)
             {
                 int k = (int)vk;
                 NavKey nav =

@@ -40,6 +40,7 @@ internal sealed partial class OverlayForm
     /// changes.</summary>
     private void UpdatePromotedWindow()
     {
+        UpdatePromotedKeyRouting();
         if (!_open || _items.Count == 0 || _committing)
         {
             if (!_committing) DemotePromotedWindow(restore: true);
@@ -81,6 +82,71 @@ internal sealed partial class OverlayForm
         Vector2 c = TileScreenCenter(it);
         if (c.X < 0 || c.Y < 0 || c.X > view.Width || c.Y > view.Height) return; // tile off-screen
         PromoteWindow(it, c);
+    }
+
+    /// <summary>
+    /// Single left click on a tile: focus that app in place while the overview stays open — the
+    /// real window is promoted over the tile and takes keyboard focus; Esc/Enter/arrows then go to
+    /// the app (NavKeysPassThrough). Clicking the canvas restores the window to its desktop
+    /// placement and returns focus to the overview. Windows that cannot be promoted in place
+    /// (another virtual desktop, minimized/not promotable, drilled stack) keep the old behaviour
+    /// of committing to the desktop.
+    /// </summary>
+    private void FocusTileInPlace(int idx)
+    {
+        if (idx < 0 || idx >= _items.Count) return;
+        WindowItem it = _items[idx];
+        _selected = idx;
+        if (Drilled || it.IsOtherDesktop || it.IsMinimized || !IsPromotable(it) || _committing)
+        {
+            BeginCommit(idx);
+            return;
+        }
+        // Promotion needs the canvas at rest; finish an open/settle animation immediately so the
+        // next UpdatePromotedWindow does not demote the just-promoted window.
+        if (_opening || _camera.IsSettling)
+        {
+            _opening = false;
+            _camera.SnapTo(_camera.TargetCenter, _camera.TargetZoom);
+        }
+        if (_promotedHwnd != IntPtr.Zero && _promotedHwnd != it.Hwnd)
+            DemotePromotedWindow(restore: true);
+        if (_promotedHwnd != it.Hwnd)
+            PromoteWindow(it, TileScreenCenter(it));
+        if (_promotedHwnd == it.Hwnd)
+        {
+            _promotedKeepOnHide = false;
+            ActivateVerified(it.Hwnd);
+            Log.Write($"focus-in-place: hwnd=0x{it.Hwnd:X}");
+        }
+        UpdatePromotedKeyRouting();
+        _renderDirty = true;
+    }
+
+    /// <summary>
+    /// Nav keys (Esc/Enter/arrows) are only overlay shortcuts while the overlay itself has focus.
+    /// Once a promoted real window owns the foreground (clicking it or FocusTileInPlace) they pass
+    /// through to the app so typing/Enter/Esc in the app no longer commits or moves the overlay.
+    /// </summary>
+    private void UpdatePromotedKeyRouting(IntPtr foregroundRoot = default)
+    {
+        if (_hook == null) return;
+        bool pass = false;
+        if (_promotedHwnd != IntPtr.Zero)
+        {
+            IntPtr fg = foregroundRoot != IntPtr.Zero ? foregroundRoot : NativeMethods.GetForegroundWindow();
+            if (fg != IntPtr.Zero && fg != Handle)
+            {
+                if (fg == _promotedHwnd || NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT) == _promotedHwnd)
+                    pass = true;
+                else
+                {
+                    int fgPid = WindowScanner.ProcessIdOf(fg);
+                    pass = fgPid != 0 && fgPid == WindowScanner.ProcessIdOf(_promotedHwnd);
+                }
+            }
+        }
+        _hook.NavKeysPassThrough = pass;
     }
 
     private bool IsPromotable(WindowItem it)
@@ -168,6 +234,7 @@ internal sealed partial class OverlayForm
         IntPtr hwnd = _promotedHwnd;
         if (hwnd == IntPtr.Zero) return;
         _promotedHwnd = IntPtr.Zero;
+        if (_hook != null) _hook.NavKeysPassThrough = false;
         Log.Write($"demote: hwnd=0x{hwnd:X} restore={restore}");
         try
         {

@@ -395,8 +395,15 @@ internal sealed class Renderer : IDisposable
             var dest = System.Drawing.Rectangle.FromLTRB(
                 (int)MathF.Ceiling(tl.X + side), (int)MathF.Ceiling(tl.Y + side),
                 (int)MathF.Floor(br.X - side), (int)MathF.Floor(br.Y - side));
-            dest.Intersect(new System.Drawing.Rectangle(0, 0, _width, _height));
             if (dest.Width < 8 || dest.Height < 8) continue;
+            // Do NOT clip the destination rect to the screen: DWM scales the whole source window
+            // into whatever rect it is given, so shrinking it to the visible part squeezed a tile
+            // that sat past the screen edge instead of letting it run off cleanly. The full rect is
+            // passed (negative/overflow coordinates included) and DWM clips it against the window
+            // surface; we only skip tiles that are entirely off-screen.
+            var visible = System.Drawing.Rectangle.Intersect(dest,
+                new System.Drawing.Rectangle(0, 0, _width, _height));
+            if (visible.Width <= 0 || visible.Height <= 0) continue;
 
             byte alpha = (byte)Math.Clamp((int)MathF.Round(opacity * 255f), 0, 255);
             // Client-area-only: the window's own title bar/frame is omitted so the tile does not

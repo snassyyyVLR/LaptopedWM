@@ -204,9 +204,15 @@ internal sealed partial class OverlayForm : Form
         if (_swipeSwitching && IsShellOverlayWindow(hwnd))
             DismissExplorerSwitcher(hwnd);
 
-        if (_open) return;
         IntPtr root = NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT);
         if (root == IntPtr.Zero) return;
+        if (_open)
+        {
+            // Foreground moving to/from the promoted real window changes whether Esc/Enter/arrows
+            // belong to the app or to the overlay.
+            UpdatePromotedKeyRouting(root);
+            return;
+        }
         BumpMru(root);
         OnForegroundChangedForControl(root);
 
@@ -3684,6 +3690,14 @@ internal sealed partial class OverlayForm : Form
         if (finalizeCommit) FinalizeCommit();
     }
 
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        // Foreground events skip our own process, so picking the overlay (clicking the canvas)
+        // re-enables overlay shortcuts here.
+        if (_open) UpdatePromotedKeyRouting();
+    }
+
     protected override void OnMouseDown(MouseEventArgs e)
     {
         if (_committing) return;
@@ -4303,7 +4317,7 @@ internal sealed partial class OverlayForm : Form
                     CloseTile(_items[_hoverIndex]);
                     return;
                 }
-                if (clickHit >= 0 && clickHit < _items.Count) BeginCommit(clickHit);
+                if (clickHit >= 0 && clickHit < _items.Count) FocusTileInPlace(clickHit);
                 return;
             }
 
