@@ -3463,8 +3463,13 @@ internal sealed partial class OverlayForm : Form
             {
                 var s = _renderer.LiftedTileScreenRect(_camera, _items, i);
                 if (s.Width < 60f || s.Height < 40f) continue;
-                var cr = Render.Renderer.CloseButtonRect(s.X, s.Y, s.Width, s.Height);
-                if (cr.Contains(p.X, p.Y)) { _hoverIndex = i; _hoverClose = true; break; }
+                // Thumbnailed tiles have no hover close button (the DWM thumbnail covers the
+                // chrome); Close stays available in the right-click menu.
+                if (!_renderer.IsThumbnailed(_items[i].Hwnd))
+                {
+                    var cr = Render.Renderer.CloseButtonRect(s.X, s.Y, s.Width, s.Height);
+                    if (cr.Contains(p.X, p.Y)) { _hoverIndex = i; _hoverClose = true; break; }
+                }
                 if (s.Contains(p.X, p.Y)) { _hoverIndex = i; _hoverClose = false; break; }
             }
         }

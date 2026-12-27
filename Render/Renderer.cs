@@ -341,6 +341,10 @@ internal sealed class Renderer : IDisposable
     /// tile's inset preview rectangle through <see cref="ThumbnailTargets"/>.</summary>
     public bool UseDwmThumbnails { get; set; } = true;
 
+    /// <summary>True when this frame draws the window's tile preview via a DWM thumbnail (the
+    /// renderer then skips snapshot/live bitmap draws and tile chrome — the thumbnail covers it).</summary>
+    public bool IsThumbnailed(IntPtr hwnd) => UseDwmThumbnails && _thumbnailed.Contains(hwnd);
+
     /// <summary>Window currently promoted to its real HWND at 1:1: no DWM thumbnail is registered
     /// for it (the real window sits on top of the tile and must not be overdrawn).</summary>
     public IntPtr PromotedHwnd { get; set; }
@@ -381,13 +385,15 @@ internal sealed class Renderer : IDisposable
             float sw = br.X - tl.X, sh = br.Y - tl.Y;
             if (sw < 60f || sh < 40f) continue;
 
-            // Keep the rounded card frame and the chrome header band (app icon, stack badge, close
-            // button) outside the thumbnail: DWM thumbnails draw above the destination's content.
-            bool chrome = sw >= 110f && sh >= 72f;
-            float side = chrome ? 6f : 2f;
-            float top = chrome ? 36f : side;
+            // DWM thumbnails draw above the destination's own content: fill the card interior just
+            // inside the rounded frame/border (a few px), with no header band. Tile chrome (app
+            // icon, stack badge, hover close) is omitted for thumbnailed tiles; the selected
+            // window title caption carries the stack count and right-click still offers Close.
+            // Inset >= ~0.3 * corner radius keeps the rectangle inside the rounded-rect arc.
+            float radiusPx = _theme.CornerRadius * camera.Zoom;
+            float side = MathF.Max(4f, radiusPx * 0.31f);
             var dest = System.Drawing.Rectangle.FromLTRB(
-                (int)MathF.Ceiling(tl.X + side), (int)MathF.Ceiling(tl.Y + top),
+                (int)MathF.Ceiling(tl.X + side), (int)MathF.Ceiling(tl.Y + side),
                 (int)MathF.Floor(br.X - side), (int)MathF.Floor(br.Y - side));
             dest.Intersect(new System.Drawing.Rectangle(0, 0, _width, _height));
             if (dest.Width < 8 || dest.Height < 8) continue;
@@ -1083,6 +1089,9 @@ internal sealed class Renderer : IDisposable
         for (int i = 0; i < items.Count; i++)
         {
             WindowItem it = items[i];
+            // DWM thumbnails draw above our content, so icon/badge/close would be hidden under the
+            // thumbnail; thumbnailed tiles stay clean (Close is in the right-click menu).
+            if (IsThumbnailed(it.Hwnd)) continue;
             float lift = i < _lifts.Length ? _lifts[i] : 1f;
             float gx = it.WorldSize.X * (lift - 1f) * 0.5f;
             float gy = it.WorldSize.Y * (lift - 1f) * 0.5f;
@@ -2758,8 +2767,13 @@ internal sealed class Renderer : IDisposable
         else
         {
             if (_theme.ShowTitles && selectedIndex >= 0 && selectedIndex < items.Count)
-                _d2d.DrawText(items[selectedIndex].Title, _captionFormat,
+            {
+                string caption = items[selectedIndex].Title;
+                if (items[selectedIndex].StackCount > 1)
+                    caption += $"  ·  {items[selectedIndex].StackCount} windows";
+                _d2d.DrawText(caption, _captionFormat,
                     new Rect(0, _safeTop + 22f, _width, 30f), _text, DrawTextOptions.Clip);
+            }
 
             if (_theme.ShowHints)
                 _d2d.DrawText("drag tile to arrange · Ctrl+drag snaps · Ctrl+Z undo · drag canvas / 2-finger scroll pan · pinch or Ctrl+wheel zoom · 4-finger swipe focus · click/Enter switch · Esc",

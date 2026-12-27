@@ -40,8 +40,11 @@ internal sealed partial class OverlayForm
         if (_promotedHwnd != IntPtr.Zero)
         {
             WindowItem? current = _selected >= 0 && _selected < _items.Count ? _items[_selected] : null;
+            // IsSettling (not just tweening) covers the exponential pan/zoom settle: during a wheel
+            // zoom the camera keeps moving for many frames without a tween, which used to toggle
+            // promote/demote every frame (windows flashing in and out).
             bool stillValid = current != null && current.Hwnd == _promotedHwnd && !Drilled && !_opening &&
-                              !_camera.IsAnimating && !_mouseDown && _tileDrag < 0 && _tileResize < 0 &&
+                              !_camera.IsSettling && !_mouseDown && _tileDrag < 0 && _tileResize < 0 &&
                               !_draw.Active && _editingPin == null && _settings == null && IsPromotable(current!);
             if (stillValid)
             {
@@ -54,7 +57,7 @@ internal sealed partial class OverlayForm
             return;
         }
 
-        if (_selected < 0 || _selected >= _items.Count || Drilled || _opening || _camera.IsAnimating ||
+        if (_selected < 0 || _selected >= _items.Count || Drilled || _opening || _camera.IsSettling ||
             _mouseDown || _tileDrag >= 0 || _tileResize >= 0 || _standInDrag >= 0 || _widgetDrag >= 0 ||
             _draw.Active || _editingPin != null || _settings != null || _showCheatsheet)
             return;
