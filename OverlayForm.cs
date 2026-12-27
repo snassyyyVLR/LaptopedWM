@@ -2588,8 +2588,10 @@ internal sealed partial class OverlayForm : Form
     private void SyncWallpaper(bool force = false)
     {
         if (_captures == null) return;
-        if (!AppTheme.UseWallpaper)
+        if (!AppTheme.UseWallpaper || CanvasShaders.IsActive(AppTheme))
         {
+            // The infinite-canvas shader background replaces the captured desktop wallpaper, so
+            // there is no live wallpaper session to keep running.
             _captures.ClearWallpaper();
             _captures.ClearStaticWallpaper();
             _wpInit = false;

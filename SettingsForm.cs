@@ -214,6 +214,8 @@ internal sealed class SettingsForm : Form, IMessageFilter
         Toggle("Show paint tools", () => _theme.ShowPaintButton, v => _theme.ShowPaintButton = v, ref y);
 
         Section("Wallpaper", ref y);
+        Choice("Canvas shader", Core.CanvasShaders.Options, () => _theme.CanvasShader,
+            v => _theme.CanvasShader = v, ref y);
         Toggle("Use desktop wallpaper", () => _theme.UseWallpaper, v => _theme.UseWallpaper = v, ref y);
         Toggle("Show desktop icons", () => _theme.ShowDesktopIcons, v => _theme.ShowDesktopIcons = v, ref y);
         Slider("Blur", 0, 40, () => _theme.BlurAmount, v => _theme.BlurAmount = v, ref y);
@@ -460,7 +462,7 @@ internal sealed class SettingsForm : Form, IMessageFilter
         _theme.HoverLift = d.HoverLift; _theme.AnimSpeed = d.AnimSpeed;
         _theme.SettleSpeed = d.SettleSpeed; _theme.BorderThickness = d.BorderThickness;
         _theme.DotSize = d.DotSize; _theme.DotSpacing = d.DotSpacing;
-        _theme.UseWallpaper = d.UseWallpaper; _theme.BlurAmount = d.BlurAmount;
+        _theme.UseWallpaper = d.UseWallpaper; _theme.CanvasShader = d.CanvasShader; _theme.BlurAmount = d.BlurAmount;
         _theme.TintColor = d.TintColor; _theme.TintStrength = d.TintStrength;
         _theme.SummonMods = d.SummonMods; _theme.SummonKey = d.SummonKey;
         _theme.TrackpadEnabled = d.TrackpadEnabled;
@@ -535,6 +537,38 @@ internal sealed class SettingsForm : Form, IMessageFilter
             Font = new Font("Segoe UI Semibold", 8.5f),
         });
         y += 28;
+    }
+
+    private void Choice(string label, (string Value, string Label)[] options, Func<string> get,
+        Action<string> set, ref int y)
+    {
+        _content.Controls.Add(new Label { Text = label, Left = 22, Top = y + 4, AutoSize = true, ForeColor = ModernUI.Text });
+        string cur = get() ?? "";
+        int idx = Array.FindIndex(options, o => string.Equals(o.Value, cur, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0) idx = 0;
+        var val = new Label
+        {
+            Text = options[idx].Label,
+            Left = Cw - 214,
+            Top = y - 1,
+            Width = 204,
+            Height = 28,
+            ForeColor = ModernUI.Text,
+            TextAlign = ContentAlignment.MiddleRight,
+            Cursor = Cursors.Hand,
+        };
+        val.MouseEnter += (_, _) => val.ForeColor = ModernUI.Accent;
+        val.MouseLeave += (_, _) => val.ForeColor = ModernUI.Text;
+        val.Click += (_, _) =>
+        {
+            int curIdx = Array.FindIndex(options, o => string.Equals(o.Value, get() ?? "", StringComparison.OrdinalIgnoreCase));
+            int next = (curIdx + 1) % options.Length;
+            set(options[next].Value);
+            val.Text = options[next].Label;
+            Emit();
+        };
+        _content.Controls.Add(val);
+        y += 34;
     }
 
     private void Swatch(string label, Func<int> get, Action<int> set, ref int y)

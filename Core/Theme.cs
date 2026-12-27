@@ -107,6 +107,9 @@ internal sealed class Theme
     }
 
     public bool UseWallpaper { get; set; } = false;
+    // Infinite-canvas shader background: CanvasShaders.FollowShell mirrors LaptopedUI's active
+    // shader wallpaper; "rose-quartz"/"midnight-violet" pin one; "" keeps the normal background.
+    public string CanvasShader { get; set; } = CanvasShaders.Default;
     public bool ShowDesktopIcons { get; set; } = false;
     public int BlurAmount { get; set; } = 8;
     public int TintColor { get; set; } = 0;
@@ -230,6 +233,7 @@ internal sealed class Theme
         PauseFullscreenCaptures = PauseFullscreenCaptures,
         FullRatePreviewApps = new List<string>(FullRatePreviewApps ?? new List<string>()),
         UseWallpaper = UseWallpaper,
+        CanvasShader = CanvasShader,
         ShowDesktopIcons = ShowDesktopIcons,
         BlurAmount = BlurAmount,
         TintColor = TintColor,

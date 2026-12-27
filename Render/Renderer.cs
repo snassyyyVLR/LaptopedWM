@@ -557,8 +557,32 @@ internal sealed class Renderer : IDisposable
 
         StepHoverSprings(items, hoverIndex, commitFade, dt);
         if (draw != null) StepButtonSprings(draw, dt);
-        if (_theme.UseWallpaper && wallpaper != null) EnsureWallpaperCache(wallpaper);
-        bool bgCached = EnsureBackgroundCache(camera, wallpaper, commitFade, globalOpacity);
+
+        // Infinite-canvas shader background (LaptopedUI's ink-marble wallpapers): baked chunk
+        // textures move with the camera instead of sitting fixed to the screen. Any failure falls
+        // back to the regular solid/desktop wallpaper background.
+        string shaderPalette = _shaderBgBroken ? "" : CanvasShaders.Resolve(_theme);
+        bool shaderBg = shaderPalette.Length > 0;
+        if (shaderBg)
+        {
+            try
+            {
+                _shaderBg ??= new CanvasShaderBackground(_d3dDevice, _d3dContext, _d2d);
+                shaderBg = _shaderBg.EnsureVisible(shaderPalette, camera);
+            }
+            catch (Exception ex)
+            {
+                Core.Log.Ex("CanvasShaderBackground", ex);
+                shaderBg = false;
+            }
+            if (!shaderBg)
+            {
+                _shaderBgBroken = true;
+                Core.Log.Write("CanvasShaderBackground: disabled; using the regular background");
+            }
+        }
+        if (!shaderBg && _theme.UseWallpaper && wallpaper != null) EnsureWallpaperCache(wallpaper);
+        bool bgCached = !shaderBg && EnsureBackgroundCache(camera, wallpaper, commitFade, globalOpacity);
 
         try
         {
@@ -577,8 +601,15 @@ internal sealed class Renderer : IDisposable
             {
                 _d2d.Clear(Theme.ToColor4(_theme.Background));
 
-                if (_theme.UseWallpaper && wallpaper != null)
+                if (shaderBg)
+                {
+                    _shaderBg!.Draw(camera, 1f);
+                    _d2d.Transform = Matrix3x2.Identity;
+                }
+                else if (_theme.UseWallpaper && wallpaper != null)
+                {
                     DrawWallpaper(wallpaper);
+                }
 
                 if (_theme.ShowDots)
                     DrawDotGrid(camera, (1f - commitFade * 0.9f) * globalOpacity);
@@ -745,6 +776,10 @@ internal sealed class Renderer : IDisposable
         SafeDispose(_target);
         _target = null;
 
+        try { _shaderBg?.Dispose(); } catch { }
+        _shaderBg = null;
+        _shaderBgBroken = false;
+
         foreach (var g in _dotTileGeos.Values) SafeDispose(g);
         _dotTileGeos.Clear();
         _dotTileSpacing = -1f; _dotTileRadius = -1f;
@@ -861,6 +896,8 @@ internal sealed class Renderer : IDisposable
     }
 
     private bool _wpBlurBroken;
+    private CanvasShaderBackground? _shaderBg;
+    private bool _shaderBgBroken;
     private ID2D1Bitmap1? _wallpaperCache;
     private ID2D1Bitmap? _wallpaperCacheSource;
     private float _wallpaperCacheBlur = -1f;
@@ -966,6 +1003,7 @@ internal sealed class Renderer : IDisposable
     /// lazily on the next open instead of staying resident in a tray-only app.</summary>
     public void OnOverlayHidden()
     {
+        _shaderBg?.ReleaseChunks();
         SafeDispose(_wallpaperCache);
         _wallpaperCache = null;
         _wallpaperCacheSource = null;
