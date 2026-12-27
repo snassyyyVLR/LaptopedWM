@@ -20,7 +20,10 @@ internal sealed partial class OverlayForm
     private bool _promotedKeepOnHide;
     private NativeMethods.WINDOWPLACEMENT _promotedPlacement;
     private bool _hasPromotedPlacement;
-    private PromotedWheelHook? _promotedWheelHook;
+    // No global mouse hook here: a WH_MOUSE_LL hook installed by this UI thread is starved while
+    // the render loop is busy/sleeping, which made the whole system cursor lag and stutter whenever
+    // a promoted window was focused. Ctrl+wheel over the canvas (not over the promoted window)
+    // still zooms.
 
     private Vector2 _promotedTileCenter; // client-space tile centre when promoted (motion check)
     // Settled zoom of the last canvas open: promotion requires zooming in beyond it, so opening
@@ -145,7 +148,6 @@ internal sealed partial class OverlayForm
             _promotedHwnd = hwnd;
             _promotedTileCenter = clientCenter;
             Log.Write($"promote: hwnd=0x{hwnd:X} zoom={_camera.Zoom:0.###}");
-            EnsurePromotedWheelHook().SetActive(true);
             NativeMethods.SetWindowPos(hwnd, NativeMethods.HWND_TOPMOST, x - padL, y - padT,
                 Math.Max(1, frame.Width + padL + padR), Math.Max(1, frame.Height + padT + padB),
                 NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
@@ -166,7 +168,6 @@ internal sealed partial class OverlayForm
         IntPtr hwnd = _promotedHwnd;
         if (hwnd == IntPtr.Zero) return;
         _promotedHwnd = IntPtr.Zero;
-        _promotedWheelHook?.SetActive(false);
         Log.Write($"demote: hwnd=0x{hwnd:X} restore={restore}");
         try
         {
@@ -187,36 +188,6 @@ internal sealed partial class OverlayForm
         }
         catch (Exception ex) { Log.Ex("DemotePromotedWindow", ex); }
         _hasPromotedPlacement = false;
-    }
-
-    private PromotedWheelHook EnsurePromotedWheelHook()
-    {
-        if (_promotedWheelHook == null)
-        {
-            _promotedWheelHook = new PromotedWheelHook();
-            _promotedWheelHook.Wheel += (delta, screenPt) => PostToUi(() => ApplyPromotedWheelZoom(delta, screenPt));
-        }
-        return _promotedWheelHook;
-    }
-
-    /// <summary>Ctrl+wheel while a real window is promoted: zoom the canvas at the pointer (the
-    /// promoted window is restored first by UpdatePromotedWindow once the camera moves).</summary>
-    private void ApplyPromotedWheelZoom(int delta, Point screenPoint)
-    {
-        if (!_open || _promotedHwnd == IntPtr.Zero) return;
-        int zoomSpeed = Math.Clamp(AppTheme.TrackpadZoomSpeed, 50, 200);
-        float factor = MathF.Pow(WheelZoomBase, (delta / 120f) * zoomSpeed / 100f);
-        if (!float.IsFinite(factor) || factor <= 0f) return;
-        Point client = PointToClient(screenPoint);
-        _camera.ZoomAt(new Vector2(client.X, client.Y), factor);
-        CancelPanMomentum();
-        _renderDirty = true;
-    }
-
-    private void DisposePromotedWheelHook()
-    {
-        try { _promotedWheelHook?.Dispose(); } catch { }
-        _promotedWheelHook = null;
     }
 
     /// <summary>Called from HideOverlay and ExitApplication: restores the promoted window unless

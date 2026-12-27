@@ -4486,7 +4486,6 @@ internal sealed partial class OverlayForm : Form
             if (_minHook != IntPtr.Zero) { NativeMethods.UnhookWinEvent(_minHook); _minHook = IntPtr.Zero; }
             try { _wmEventTimer?.Stop(); _wmEventTimer?.Dispose(); } catch { }
             _hook?.Dispose();
-            DisposePromotedWheelHook();
             try { _dwmThumbs?.Dispose(); } catch { }
             _dwmThumbs = null;
             _captures?.Dispose();
