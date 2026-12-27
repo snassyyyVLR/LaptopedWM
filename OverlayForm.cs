@@ -2090,6 +2090,8 @@ internal sealed partial class OverlayForm : Form
             _camera.FitAll(_items, animate: true);
     }
 
+    private bool _inventoryReady;
+
     private void RescanIfChanged()
     {
         if (_committing || _tileDrag >= 0) return;
@@ -2098,10 +2100,41 @@ internal sealed partial class OverlayForm : Form
         Dictionary<string, Vector2> prevSizes = new(SavedSizes, StringComparer.Ordinal);
         var raw = WindowScanner.Scan(Handle, sizeCache: SavedSizes);
         if (_closed.Count > 0) raw.RemoveAll(it => _closed.Contains(it.Hwnd));
+        SyncTileSizesFromWindows(raw);
         var now = raw.Select(r => r.Hwnd).ToHashSet();
+        bool firstInventory = !_inventoryReady;
+        _inventoryReady = true;
         if (now.SetEquals(_lastScanHwnds)) return;
-        AdoptNewWindows(raw, prevSizes);
+        if (!firstInventory) AdoptNewWindows(raw, prevSizes);
         RefreshItems();
+    }
+
+    /// <summary>Keeps each canvas tile sized like its real window: when the app window is resized
+    /// (dragging its borders, snapping, maximizing/unmaximizing) the tile follows instead of
+    /// staying at the size it had when the canvas first saw it.</summary>
+    private void SyncTileSizesFromWindows(List<WindowItem> raw)
+    {
+        if (_tileResize >= 0 || _tileDrag >= 0 || _shelfDrag >= 0 || _committing) return;
+        foreach (WindowItem r in raw)
+        {
+            if (r.IsOtherDesktop || r.IsMinimized || r.Hwnd == IntPtr.Zero) continue;
+            int idx = _items.FindIndex(i => !i.IsOtherDesktop && i.Hwnd == r.Hwnd);
+            if (idx < 0) continue;
+            WindowItem it = _items[idx];
+            bool promoted = it.Hwnd == _promotedHwnd;
+            if (promoted && NativeMethods.IsZoomed(it.Hwnd)) continue; // keep the tile size while maximized
+            if (MathF.Abs(it.WorldSize.X - r.WorldSize.X) < 1.5f &&
+                MathF.Abs(it.WorldSize.Y - r.WorldSize.Y) < 1.5f)
+                continue;
+            Vector2 oldSize = it.WorldSize;
+            Vector2 center = it.WorldPos + oldSize * 0.5f;
+            it.WorldSize = r.WorldSize;
+            it.WorldPos = center - it.WorldSize * 0.5f; // keep the tile centre in place
+            SavedSizes[it.AppKey] = r.WorldSize;
+            if (promoted) _promotedTileCenter = TileScreenCenter(it);
+            _renderDirty = true;
+            Log.Write($"resize-follow: hwnd=0x{it.Hwnd:X} {oldSize.X:0}x{oldSize.Y:0} -> {r.WorldSize.X:0}x{r.WorldSize.Y:0}");
+        }
     }
 
     /// <summary>
@@ -3029,6 +3062,7 @@ internal sealed partial class OverlayForm : Form
             raw.SwipeDown += () => PostToUi(OnSwipeDown);
             raw.FourSwipe += dir => PostToUi(() => OnRawFourSwipe(dir));
             raw.FourTap += () => PostToUi(OnRawFourTap);
+            raw.TwoFingerPan += (dx, dy) => PostToUi(() => OnRawTwoFingerPan(dx, dy));
 
             _swipeDismissTimer.Tick += SwipeDismissTick;
         }
@@ -3037,6 +3071,20 @@ internal sealed partial class OverlayForm : Form
             Core.Log.Ex("InitializeRawTouchpad", ex);
             _touchpadRaw = null;
         }
+    }
+
+    /// <summary>Two-finger scroll from the precision touchpad while a screen-covering focused
+    /// window leaves no exposed canvas: pans the canvas (and hands focus back to the canvas so
+    /// the window reverts to its preview).</summary>
+    private void OnRawTwoFingerPan(float dx, float dy)
+    {
+        if (!_open || _committing || _touchpadRaw == null || !_touchpadRaw.TwoFingerPanActive) return;
+        Vector2 delta = new Vector2(dx * Math.Max(1, ClientSize.Width) * 0.9f,
+                                    dy * Math.Max(1, ClientSize.Height) * 1.5f);
+        if (delta.LengthSquared() < 0.04f) return;
+        ReturnFocusToOverlayForCanvasInput();
+        ApplyPan(delta);
+        _renderDirty = true;
     }
 
     private void OnApplicationExit(object? sender, EventArgs e)

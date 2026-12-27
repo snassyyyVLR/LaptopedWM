@@ -53,6 +53,7 @@ internal sealed partial class OverlayForm
     {
         UpdatePromotedKeyRouting();
         AlwaysOpenFollowForeground();
+        UpdateRawTouchpadPanMode();
         if (!_open || _items.Count == 0 || _committing)
         {
             if (!_committing) DemotePromotedWindow(restore: true);
@@ -223,6 +224,32 @@ internal sealed partial class OverlayForm
         UpdatePromotedKeyRouting();
     }
 
+    private void UpdateRawTouchpadPanMode()
+    {
+        if (_touchpadRaw == null) return;
+        bool active = false;
+        if (_open && _promotedHwnd != IntPtr.Zero && NativeMethods.IsWindow(_promotedHwnd))
+        {
+            IntPtr fg = NativeMethods.GetForegroundWindow();
+            IntPtr root = fg != IntPtr.Zero ? NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT) : IntPtr.Zero;
+            if (fg == _promotedHwnd || root == _promotedHwnd)
+            {
+                // Only when the focused window covers the visible canvas with no usable margin to
+                // start a pan gesture on the overlay itself.
+                if (NativeMethods.GetWindowRect(_promotedHwnd, out NativeMethods.RECT wr))
+                {
+                    Point origin = PointToScreen(Point.Empty);
+                    int l = wr.Left - origin.X, t = wr.Top - origin.Y;
+                    int r = wr.Right - origin.X, b = wr.Bottom - origin.Y;
+                    const int margin = 40;
+                    int w = Math.Max(1, ClientSize.Width), h = Math.Max(1, ClientSize.Height);
+                    active = l <= margin && t <= margin && r >= w - margin && b >= h - margin;
+                }
+            }
+        }
+        _touchpadRaw.TwoFingerPanActive = active;
+    }
+
     private void EnsureForegroundWindowAboveCanvas(IntPtr root)
     {
         if (root == IntPtr.Zero || root == Handle) { ClearCanvasRaised(); return; }
@@ -367,10 +394,29 @@ internal sealed partial class OverlayForm
             if (!NativeMethods.IsWindow(hwnd)) { _hasPromotedPlacement = false; return; }
             if (restore && _hasPromotedPlacement)
             {
+                var wp = _promotedPlacement;
+                bool minimized = NativeMethods.IsIconic(hwnd);
+                if (minimized)
+                {
+                    // The user minimized the promoted window: restore its original placement
+                    // rect/state without un-minimizing it (SetWindowPlacement with SW_SHOWNORMAL
+                    // used to pop it right back up, making minimize look impossible).
+                    wp.showCmd = 7; // SW_SHOWMINNOACTIVE
+                }
+                else if (!NativeMethods.IsZoomed(hwnd) &&
+                         NativeMethods.GetWindowRect(hwnd, out NativeMethods.RECT cur) &&
+                         cur.Width > 0 && cur.Height > 0)
+                {
+                    // Preserve a resize done while the window was focused; only its original
+                    // desktop position is restored.
+                    var nr = wp.rcNormalPosition;
+                    nr.Right = nr.Left + cur.Width;
+                    nr.Bottom = nr.Top + cur.Height;
+                    wp.rcNormalPosition = nr;
+                }
                 if (!_promotedWasTopMost)
                     NativeMethods.SetWindowPos(hwnd, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0,
                         NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
-                var wp = _promotedPlacement;
                 NativeMethods.SetWindowPlacement(hwnd, ref wp);
             }
             else if (!_promotedWasTopMost)

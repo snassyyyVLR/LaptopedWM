@@ -101,6 +101,13 @@ internal sealed unsafe class TouchpadRawInput : IDisposable
 
     /// <summary>First sideways threshold crossed: open the app switcher. <c>back</c> true = previous window.</summary>
     public event Action<bool>? SwitchApps;
+    /// <summary>Two-finger pan (centroid delta in normalized touchpad units) while
+    /// <see cref="TwoFingerPanActive"/> is set — used to pan the canvas when a focused window
+    /// covers the whole screen and no canvas dock is exposed.</summary>
+    public event Action<float, float>? TwoFingerPan;
+    public bool TwoFingerPanActive { get; set; }
+    private bool _panPrevValid;
+    private float _panPrevCx, _panPrevCy;
 
     /// <summary>Further sideways step while switching. <c>back</c> true = previous window.</summary>
     public event Action<bool>? Step;
@@ -381,7 +388,24 @@ internal sealed unsafe class TouchpadRawInput : IDisposable
             TouchpadAllow allow = CurrentAllow();
             for (int f = 0; f < _frames.Count; f++)
             {
-                TouchpadAction? action = _tracker.Frame(_frames[f], allow);
+                List<(float X, float Y)> frame = _frames[f];
+                if (TwoFingerPanActive)
+                {
+                    if (frame.Count == 2)
+                    {
+                        float cx = (frame[0].X + frame[1].X) * 0.5f;
+                        float cy = (frame[0].Y + frame[1].Y) * 0.5f;
+                        if (_panPrevValid)
+                        {
+                            float pdx = cx - _panPrevCx, pdy = cy - _panPrevCy;
+                            if (pdx != 0f || pdy != 0f) TwoFingerPan?.Invoke(pdx, pdy);
+                        }
+                        _panPrevCx = cx; _panPrevCy = cy; _panPrevValid = true;
+                    }
+                    else _panPrevValid = false;
+                }
+                else _panPrevValid = false;
+                TouchpadAction? action = _tracker.Frame(frame, allow);
                 if (action.HasValue) Dispatch(action.Value);
             }
         }
