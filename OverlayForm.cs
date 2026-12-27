@@ -204,16 +204,7 @@ internal sealed partial class OverlayForm : Form
         if (_swipeSwitching && IsShellOverlayWindow(hwnd))
             DismissExplorerSwitcher(hwnd);
 
-        if (_open)
-        {
-            // The promoted (real, zoomed-in) window was clicked/focused: that selects it.
-            if (_promotedHwnd != IntPtr.Zero && hwnd != IntPtr.Zero)
-            {
-                IntPtr promotedRoot = NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT);
-                if (promotedRoot == _promotedHwnd) PostToUi(CommitPromotedFromClick);
-            }
-            return;
-        }
+        if (_open) return;
         IntPtr root = NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT);
         if (root == IntPtr.Zero) return;
         BumpMru(root);

@@ -6,13 +6,13 @@ using LaptopedWM.Native;
 
 namespace LaptopedWM;
 
-// Focused/zoomed tile = the real window: when the canvas settles at ~1:1 on the selected tile,
-// the real HWND is moved once onto the tile (topmost over the overlay, no activation) so the
-// tile becomes the actual app — fields clickable, live updates, all of it. It never follows the
-// canvas: as soon as the camera moves (pan/zoom), the user starts dragging, selection changes or
-// the zoom leaves ~1:1, the window is restored to its saved placement and the DWM thumbnail
-// preview returns. Committing (Enter or clicking the promoted window) keeps the window where the
-// user sees it; cancelling restores its placement.
+// Focused/zoomed tile = the real window: once the canvas is zoomed in on the selected tile
+// (zoom >= PromoteZoomMin, no upper bound — it does not have to be exactly 1:1) and at rest, the
+// real HWND is shown over the tile at its native size, centred on the tile, topmost above the
+// overlay without activation. It never follows the canvas: any pan/zoom/drag/selection change
+// restores its saved placement first. Clicking the real window simply uses the app (the overlay
+// stays open behind it; Esc/Enter/Alt+Tab still work via the global hook); Enter keeps it where
+// the user sees it, Esc/cancel restores its original placement.
 internal sealed partial class OverlayForm
 {
     private IntPtr _promotedHwnd;
@@ -20,15 +20,15 @@ internal sealed partial class OverlayForm
     private bool _promotedKeepOnHide;
     private NativeMethods.WINDOWPLACEMENT _promotedPlacement;
     private bool _hasPromotedPlacement;
-    private Rectangle _promotedTileRect;
+    private Vector2 _promotedTileCenter; // client-space tile centre when promoted (motion check)
 
-    private const float PromoteZoomMin = 0.97f;
-    private const float PromoteZoomMax = 1.03f;
-    private const int PromoteRectTolerance = 3;
+    private const float PromoteZoomMin = 0.80f;
+    private const float PromoteMoveTolerance = 4f;
 
-    /// <summary>Runs every frame before rendering: promotes the selected tile's real window when
-    /// the canvas is at rest at ~1:1, keeps it there only while nothing moves, and demotes it
-    /// (restoring its placement) the moment the canvas, selection or zoom changes.</summary>
+    /// <summary>Runs every frame before rendering: promotes the selected tile's real window once
+    /// the canvas is zoomed in on it and at rest, keeps it only while nothing moves, and demotes it
+    /// (restoring its placement) as soon as the canvas, selection, zoom or pointer interaction
+    /// changes.</summary>
     private void UpdatePromotedWindow()
     {
         if (!_open || _items.Count == 0 || _committing)
@@ -45,16 +45,11 @@ internal sealed partial class OverlayForm
                               !_draw.Active && _editingPin == null && _settings == null && IsPromotable(current!);
             if (stillValid)
             {
-                Rectangle r = PromotedTileScreenRect(current!);
-                var viewport = new Rectangle(0, 0, Math.Max(1, ClientSize.Width), Math.Max(1, ClientSize.Height));
-                bool sameSpot = Math.Abs(r.X - _promotedTileRect.X) <= PromoteRectTolerance &&
-                                Math.Abs(r.Y - _promotedTileRect.Y) <= PromoteRectTolerance &&
-                                Math.Abs(r.Width - _promotedTileRect.Width) <= PromoteRectTolerance &&
-                                Math.Abs(r.Height - _promotedTileRect.Height) <= PromoteRectTolerance;
-                if (viewport.Contains(r) && sameSpot) return; // steady: leave the real window untouched
+                Vector2 center = TileScreenCenter(current!);
+                if ((center - _promotedTileCenter).Length() <= PromoteMoveTolerance) return;
             }
-            // The canvas/selection/zoom moved: restore the real window BEFORE anything else moves,
-            // so it never follows the cursor or camera.
+            // The canvas/selection/zoom moved or the user started interacting with the canvas:
+            // restore the real window BEFORE anything else moves, so it never follows the cursor.
             DemotePromotedWindow(restore: true);
             return;
         }
@@ -65,13 +60,12 @@ internal sealed partial class OverlayForm
             return;
 
         WindowItem it = _items[_selected];
-        float zoom = _camera.Zoom;
-        if (zoom < PromoteZoomMin || zoom > PromoteZoomMax || !IsPromotable(it)) return;
+        if (_camera.Zoom < PromoteZoomMin || !IsPromotable(it)) return;
 
-        Rectangle tile = PromotedTileScreenRect(it);
         var view = new Rectangle(0, 0, Math.Max(1, ClientSize.Width), Math.Max(1, ClientSize.Height));
-        if (!view.Contains(tile) || tile.Width < 160 || tile.Height < 100) return;
-        PromoteWindow(it, tile);
+        Vector2 c = TileScreenCenter(it);
+        if (c.X < 0 || c.Y < 0 || c.X > view.Width || c.Y > view.Height) return; // tile off-screen
+        PromoteWindow(it, c);
     }
 
     private bool IsPromotable(WindowItem it)
@@ -87,21 +81,10 @@ internal sealed partial class OverlayForm
         return true;
     }
 
-    /// <summary>Screen-space rectangle of the tile's card at the current camera (client origin +
-    /// world→screen), i.e. where the real window's visible frame should sit at 1:1.</summary>
-    private Rectangle PromotedTileScreenRect(WindowItem it)
-    {
-        Vector2 tl = _camera.WorldToScreen(it.WorldPos);
-        Vector2 br = _camera.WorldToScreen(it.WorldPos + it.WorldSize);
-        Point origin = PointToScreen(Point.Empty);
-        int x = origin.X + (int)MathF.Round(tl.X);
-        int y = origin.Y + (int)MathF.Round(tl.Y);
-        int w = (int)MathF.Round(br.X - tl.X);
-        int h = (int)MathF.Round(br.Y - tl.Y);
-        return new Rectangle(x, y, w, h);
-    }
+    private Vector2 TileScreenCenter(WindowItem it) =>
+        _camera.WorldToScreen(it.WorldPos + it.WorldSize * 0.5f);
 
-    private void PromoteWindow(WindowItem it, Rectangle tile)
+    private void PromoteWindow(WindowItem it, Vector2 clientCenter)
     {
         IntPtr hwnd = it.Hwnd;
         try
@@ -115,9 +98,43 @@ internal sealed partial class OverlayForm
             if (NativeMethods.IsZoomed(hwnd))
                 NativeMethods.ShowWindow(hwnd, NativeMethods.SW_RESTORE);
 
+            // Native visible frame size: keep the real window at its own size (never resize it) and
+            // centre it on the tile, so the zoom level does not have to match 1:1 exactly.
+            NativeMethods.RECT wr, efb;
+            Rectangle frame;
+            if (NativeMethods.GetExtendedFrameBounds(hwnd, out efb) && efb.Width > 0 && efb.Height > 0)
+                frame = Rectangle.FromLTRB(efb.Left, efb.Top, efb.Right, efb.Bottom);
+            else if (NativeMethods.GetWindowRect(hwnd, out wr))
+                frame = new Rectangle(wr.Left, wr.Top, wr.Width, wr.Height);
+            else { _hasPromotedPlacement = false; return; }
+
+            Point screenCenter = PointToScreen(new Point(
+                (int)MathF.Round(clientCenter.X), (int)MathF.Round(clientCenter.Y)));
+            var area = Screen.FromPoint(screenCenter).WorkingArea;
+            int x = screenCenter.X - frame.Width / 2;
+            int y = screenCenter.Y - frame.Height / 2;
+            if (area.Width >= frame.Width) x = Math.Clamp(x, area.Left, area.Right - frame.Width);
+            else x = area.Left;
+            if (area.Height >= frame.Height) y = Math.Clamp(y, area.Top, area.Bottom - frame.Height);
+            else y = area.Top;
+
+            // SetWindowPos positions the full window rect (with invisible resize borders on
+            // Win10/11); apply the delta to the extended frame so the visible frame lands on target.
+            int padL = 0, padT = 0, padR = 0, padB = 0;
+            if (NativeMethods.GetWindowRect(hwnd, out wr) &&
+                NativeMethods.GetExtendedFrameBounds(hwnd, out efb) && efb.Width > 0 && efb.Height > 0)
+            {
+                padL = efb.Left - wr.Left;
+                padT = efb.Top - wr.Top;
+                padR = wr.Right - efb.Right;
+                padB = wr.Bottom - efb.Bottom;
+            }
+
             _promotedHwnd = hwnd;
-            _promotedTileRect = tile;
-            MovePromotedWindow(tile);
+            _promotedTileCenter = clientCenter;
+            NativeMethods.SetWindowPos(hwnd, NativeMethods.HWND_TOPMOST, x - padL, y - padT,
+                Math.Max(1, frame.Width + padL + padR), Math.Max(1, frame.Height + padT + padB),
+                NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
         }
         catch (Exception ex)
         {
@@ -127,36 +144,9 @@ internal sealed partial class OverlayForm
         }
     }
 
-    /// <summary>Places the promoted window so its visible (extended) frame matches the tile.
-    /// SetWindowPos uses the full window rect, which includes invisible resize borders on
-    /// Win10/11, so the delta between extended frame and window rect is applied.</summary>
-    private void MovePromotedWindow(Rectangle tile)
-    {
-        if (_promotedHwnd == IntPtr.Zero || !NativeMethods.IsWindow(_promotedHwnd)) return;
-        try
-        {
-            int padL = 0, padT = 0, padR = 0, padB = 0;
-            NativeMethods.RECT wr, efb;
-            if (NativeMethods.GetWindowRect(_promotedHwnd, out wr) &&
-                NativeMethods.GetExtendedFrameBounds(_promotedHwnd, out efb) && efb.Width > 0 && efb.Height > 0)
-            {
-                padL = efb.Left - wr.Left;
-                padT = efb.Top - wr.Top;
-                padR = wr.Right - efb.Right;
-                padB = wr.Bottom - efb.Bottom;
-            }
-            int x = tile.Left - padL, y = tile.Top - padT;
-            int w = Math.Max(1, tile.Width + padL + padR);
-            int h = Math.Max(1, tile.Height + padT + padB);
-            NativeMethods.SetWindowPos(_promotedHwnd, NativeMethods.HWND_TOPMOST, x, y, w, h,
-                NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
-        }
-        catch (Exception ex) { Log.Ex("MovePromotedWindow", ex); }
-    }
-
     /// <summary>Drops the promotion. restore=true puts the window back at its saved placement
-    /// (including maximized state); restore=false keeps it where the user sees it (commit/click)
-    /// but removes our topmost flag when it was not topmost before.</summary>
+    /// (including maximized state); restore=false keeps it where the user sees it (commit) but
+    /// removes our topmost flag when it was not topmost before.</summary>
     private void DemotePromotedWindow(bool restore)
     {
         IntPtr hwnd = _promotedHwnd;
@@ -183,25 +173,13 @@ internal sealed partial class OverlayForm
         _hasPromotedPlacement = false;
     }
 
-    /// <summary>Called from HideOverlay (and ExitApplication): restores the promoted window unless
-    /// the overlay is closing into it (commit/click).</summary>
+    /// <summary>Called from HideOverlay and ExitApplication: restores the promoted window unless
+    /// the overlay is closing into it (commit).</summary>
     private void HandlePromotionOnHide()
     {
         if (_promotedHwnd == IntPtr.Zero) return;
         bool keep = _promotedKeepOnHide;
         _promotedKeepOnHide = false;
         DemotePromotedWindow(restore: !keep);
-    }
-
-    /// <summary>Called when the promoted real window becomes foreground while the canvas is open
-    /// (user clicked/focused the live window): commit it, leaving it where it is.</summary>
-    private void CommitPromotedFromClick()
-    {
-        if (!_open || _promotedHwnd == IntPtr.Zero) return;
-        IntPtr hwnd = _promotedHwnd;
-        BumpMru(hwnd);
-        _controlActivatedHwnd = hwnd;
-        _promotedKeepOnHide = true;
-        HideOverlay();
     }
 }
