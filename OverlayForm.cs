@@ -204,7 +204,16 @@ internal sealed partial class OverlayForm : Form
         if (_swipeSwitching && IsShellOverlayWindow(hwnd))
             DismissExplorerSwitcher(hwnd);
 
-        if (_open) return;
+        if (_open)
+        {
+            // The promoted (real, zoomed-in) window was clicked/focused: that selects it.
+            if (_promotedHwnd != IntPtr.Zero && hwnd != IntPtr.Zero)
+            {
+                IntPtr promotedRoot = NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT);
+                if (promotedRoot == _promotedHwnd) PostToUi(CommitPromotedFromClick);
+            }
+            return;
+        }
         IntPtr root = NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT);
         if (root == IntPtr.Zero) return;
         BumpMru(root);
@@ -551,6 +560,7 @@ internal sealed partial class OverlayForm : Form
     {
         if (Interlocked.Exchange(ref _exitRequested, 1) != 0) return;
         Core.Log.Write("exit: requested");
+        try { _promotedKeepOnHide = false; HandlePromotionOnHide(); } catch { }
 
         // Remove every LaptopedWM window from the screen before any cleanup. If the overlay is
         // open it is full-screen topmost; leaving it alive during shutdown looks like the desktop
@@ -2395,6 +2405,7 @@ internal sealed partial class OverlayForm : Form
 
         if (hwnd != IntPtr.Zero) { BumpMru(hwnd); WindowScanner.Activate(hwnd); }
         _controlActivatedHwnd = hwnd;
+        _promotedKeepOnHide = activateSelection;
         HideOverlay();
     }
 
@@ -2467,6 +2478,7 @@ internal sealed partial class OverlayForm : Form
 
         if (hwnd != IntPtr.Zero) { BumpMru(hwnd); ActivateVerified(hwnd); }
         _controlActivatedHwnd = hwnd;
+        _promotedKeepOnHide = true;
         HideOverlay();
     }
 
@@ -2681,6 +2693,7 @@ internal sealed partial class OverlayForm : Form
         if (_settings != null && !_settings.IsDisposed) { _settings.Close(); _settings = null; }
         _open = false;
         _committing = false;
+        HandlePromotionOnHide();
         bool completingTutorialClose = _tutorialStep == (int)TutorialStep.CloseOverlay &&
             !_tutorialSuppressCloseOnce && _exitRequested == 0;
         _tutorialSuppressCloseOnce = false;
@@ -3652,6 +3665,8 @@ internal sealed partial class OverlayForm : Form
             _renderer.TutorialSkipHover = _tutorialSkipHover;
             _renderer.StandIns = drilled ? null : _visibleStandIns;
             _renderer.HoverStandIn = drilled ? -1 : _hoverStandIn;
+            UpdatePromotedWindow();
+            _renderer.PromotedHwnd = _promotedHwnd;
             _renderer.Render(_camera, _items, _selected, _bitmapProvider!, commitFade, openFade,
                 _captures?.WallpaperBitmap, _hoverIndex, _hoverClose, dt,
                 drilled ? null : _visiblePins, _hoverPin, _hoverPinClose, _editingPin?.Id, _resizing?.Id, _draw,

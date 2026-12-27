@@ -72,6 +72,7 @@ internal sealed class WorkspaceCloakManager
 
     private readonly List<WorkspaceInfo> _workspaces = new();
     private readonly Dictionary<IntPtr, string> _assignment = new();
+    private readonly HashSet<IntPtr> _explicitAssignments = new();
     private readonly HashSet<IntPtr> _ourCloaks = new();
     private readonly string _recoveryPath;
     private readonly ICloakBackend _backend;
@@ -118,7 +119,16 @@ internal sealed class WorkspaceCloakManager
         workspace = workspace.Trim();
         if (workspace.Length == 0) throw new InvalidOperationException("workspace id is empty");
         _assignment[hwnd] = workspace;
+        _explicitAssignments.Add(hwnd);
         Reconcile();
+    }
+
+    private bool IsKnownWorkspace(string id)
+    {
+        if (string.Equals(id, _active, StringComparison.OrdinalIgnoreCase)) return true;
+        foreach (var w in _workspaces)
+            if (string.Equals(w.Id, id, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
     }
 
     /// <summary>Reconciles real top-level windows against the active workspace: cloaks windows
@@ -146,6 +156,14 @@ internal sealed class WorkspaceCloakManager
 
                 if (!_assignment.TryGetValue(w.Hwnd, out string? ws))
                 {
+                    ws = _active;
+                    _assignment[w.Hwnd] = ws;
+                }
+                else if (!_explicitAssignments.Contains(w.Hwnd) && !IsKnownWorkspace(ws))
+                {
+                    // Auto-assigned to a workspace that no longer exists in the shell's registry
+                    // (e.g. the pre-shell "default" before set-workspaces arrived, or a renamed
+                    // workspace): adopt the active workspace instead of hiding the window.
                     ws = _active;
                     _assignment[w.Hwnd] = ws;
                 }
@@ -179,6 +197,7 @@ internal sealed class WorkspaceCloakManager
             }
             foreach (var h in _assignment.Keys.Where(h => !live.Contains(h)).ToList())
                 _assignment.Remove(h);
+            _explicitAssignments.RemoveWhere(h => !live.Contains(h));
 
             if (persistDirty) PersistCloaks();
         }

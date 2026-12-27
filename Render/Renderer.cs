@@ -341,6 +341,10 @@ internal sealed class Renderer : IDisposable
     /// tile's inset preview rectangle through <see cref="ThumbnailTargets"/>.</summary>
     public bool UseDwmThumbnails { get; set; } = true;
 
+    /// <summary>Window currently promoted to its real HWND at 1:1: no DWM thumbnail is registered
+    /// for it (the real window sits on top of the tile and must not be overdrawn).</summary>
+    public IntPtr PromotedHwnd { get; set; }
+
     /// <summary>Tile preview rectangles for the DWM thumbnail host, recomputed on every Render()
     /// from the final camera/lift/opacity state (client pixels of the overlay window).</summary>
     public IReadOnlyList<DwmThumbnailHost.Target> ThumbnailTargets { get; private set; } =
@@ -352,15 +356,18 @@ internal sealed class Renderer : IDisposable
         if (!UseDwmThumbnails)
         {
             ThumbnailTargets = Array.Empty<DwmThumbnailHost.Target>();
+            _thumbnailed.Clear();
             return;
         }
         var list = new List<DwmThumbnailHost.Target>(items.Count);
+        _thumbnailed.Clear();
         for (int i = 0; i < items.Count; i++)
         {
             WindowItem it = items[i];
             // Cloaked/other-desktop and minimized windows have no usable live DWM thumbnail; the
             // renderer's snapshot/icon fallback stays visible for them.
             if (it.IsOtherDesktop || it.IsMinimized || it.Hwnd == IntPtr.Zero) continue;
+            if (it.Hwnd == PromotedHwnd) continue; // real window is promoted over this tile
 
             float fade = Fade(it.Hwnd);
             float opacity = (i == selectedIndex ? globalOpacity : otherOpacity) * fade * (1f - commitFade * 0.85f);
@@ -386,9 +393,10 @@ internal sealed class Renderer : IDisposable
             if (dest.Width < 8 || dest.Height < 8) continue;
 
             byte alpha = (byte)Math.Clamp((int)MathF.Round(opacity * 255f), 0, 255);
-            // Client-area-only: show the whole window (frame + title bar) like taskbar previews;
-            // the tile world size comes from the window's extended frame bounds.
-            list.Add(new DwmThumbnailHost.Target(it.Hwnd, dest, alpha, true, false));
+            // Client-area-only: the window's own title bar/frame is omitted so the tile does not
+            // show two top bars (our header band already carries the icon and close button).
+            list.Add(new DwmThumbnailHost.Target(it.Hwnd, dest, alpha, true, true));
+            _thumbnailed.Add(it.Hwnd);
         }
         ThumbnailTargets = list;
     }
@@ -854,6 +862,14 @@ internal sealed class Renderer : IDisposable
     private int _bgBackground, _bgBlur, _bgTintColor, _bgTintStrength;
     private int _bgDot, _bgDotSize, _bgDotSpacing;
     private bool _bgUseWallpaper, _bgShowDots;
+    // Camera of the previous Render() call: lets the backdrop cache stay frozen while the canvas
+    // is moving instead of rebaking a full-screen background on every pan/zoom frame.
+    private bool _bgLastFrameValid;
+    private float _bgLastCamX, _bgLastCamY, _bgLastCamZoom;
+
+    // Windows whose tile preview is drawn by a DWM thumbnail this frame: the renderer skips drawing
+    // snapshot/live bitmaps underneath (they would be overdrawn anyway).
+    private readonly HashSet<IntPtr> _thumbnailed = new();
 
     /// <summary>Builds or reuses a single opaque bitmap containing the background color, wallpaper,
     /// tint and dot grid for the current camera/theme. Skipped during fades or live wallpapers.</summary>
@@ -864,16 +880,27 @@ internal sealed class Renderer : IDisposable
         if (WallpaperIsLive && _theme.UseWallpaper) return false;
         ID2D1Bitmap? wp = _theme.UseWallpaper ? wallpaper : null;
 
-        bool same = _bgHasState && _bgCache != null &&
+        bool cameraMoving = _bgLastFrameValid &&
+            (MathF.Abs(_bgLastCamX - camera.Center.X) > 0.01f ||
+             MathF.Abs(_bgLastCamY - camera.Center.Y) > 0.01f ||
+             MathF.Abs(_bgLastCamZoom - camera.Zoom) > 0.0001f);
+        _bgLastCamX = camera.Center.X; _bgLastCamY = camera.Center.Y; _bgLastCamZoom = camera.Zoom;
+        _bgLastFrameValid = true;
+
+        bool themeSame = _bgHasState && _bgCache != null &&
             _bgCacheW == _width && _bgCacheH == _height &&
-            _bgCamX == camera.Center.X && _bgCamY == camera.Center.Y && _bgCamZoom == camera.Zoom &&
             ReferenceEquals(_bgWallpaperSource, wp) &&
             _bgBackground == _theme.Background && _bgUseWallpaper == _theme.UseWallpaper &&
             _bgShowDots == _theme.ShowDots && _bgBlur == _theme.BlurAmount &&
             _bgTintColor == _theme.TintColor && _bgTintStrength == _theme.TintStrength &&
             _bgDot == _theme.Dot && _bgDotSize == _theme.DotSize &&
             _bgDotSpacing == _theme.DotSpacing;
+        bool same = themeSame &&
+            _bgCamX == camera.Center.X && _bgCamY == camera.Center.Y && _bgCamZoom == camera.Zoom;
         if (same) return true;
+        // While the canvas is moving, keep the last baked backdrop frozen (a full-screen rebake per
+        // frame is a second render pass + wallpaper blit + dot geometry); rebake once it settles.
+        if (cameraMoving && themeSame) return true;
 
         try
         {
@@ -2609,19 +2636,22 @@ internal sealed class Renderer : IDisposable
 
         _d2d.FillRoundedRectangle(rounded, _placeholder);
 
-        var snap = SnapshotProvider?.Invoke(it);
-        bool liveReady = content != null && AspectClose(content, rect);
-        bool useLive = content != null && (liveReady || snap == null);
+        // DWM thumbnails draw the live preview on top of our content: skip snapshot/live bitmap
+        // draws underneath them (saves a textured rounded-rect fill per tile per frame).
+        bool thumbnailed = UseDwmThumbnails && _thumbnailed.Contains(it.Hwnd);
+        var snap = thumbnailed ? null : SnapshotProvider?.Invoke(it);
+        bool liveReady = !thumbnailed && content != null && AspectClose(content, rect);
+        bool useLive = !thumbnailed && content != null && (liveReady || snap == null);
 
-        if (snap != null && (!useLive || contentFade < 0.999f))
+        if (!thumbnailed && snap != null && (!useLive || contentFade < 0.999f))
             DrawTileBitmap(snap, rect, rounded, opacity);
 
-        if (useLive && contentFade > 0.003f)
+        if (!thumbnailed && useLive && contentFade > 0.003f)
             DrawTileBitmap(content!, rect, rounded, opacity * contentFade);
 
         // Cloaked windows on other virtual desktops cannot be captured live. When no saved
         // snapshot exists for them, show a large centered app icon instead of an empty tile.
-        if (snap == null && !useLive && it.IsOtherDesktop)
+        if (!thumbnailed && snap == null && !useLive && it.IsOtherDesktop)
         {
             ID2D1Bitmap? icon = IconProvider?.Invoke(it);
             if (icon != null)

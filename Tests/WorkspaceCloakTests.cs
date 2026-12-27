@@ -214,6 +214,33 @@ public class WorkspaceCloakTests
     }
 
     [Fact]
+    public void Manager_ShellRegistryReplacesDefaultWorkspace_WithoutCloakingEverything()
+    {
+        var backend = new FakeBackend();
+        var w1 = backend.Add(0xB00);
+        var w2 = backend.Add(0xB01);
+        var manager = new WorkspaceCloakManager(TempPath(), backend);
+
+        // Startup (before the shell connects): windows auto-assign to the "default" workspace.
+        manager.Reconcile();
+        Assert.Equal("default", manager.WorkspaceOf(w1.Hwnd));
+        Assert.Equal(0, w1.Cloaked);
+
+        // The shell registers its own workspace ids and makes ws1 active; existing windows must
+        // migrate to ws1 instead of being cloaked as members of the vanished "default" workspace.
+        manager.SetWorkspaces(new[]
+        {
+            new WorkspaceCloakManager.WorkspaceInfo("ws1", "DISPLAY1", "One"),
+            new WorkspaceCloakManager.WorkspaceInfo("ws2", "DISPLAY1", "Two"),
+        }, "ws1");
+        Assert.Equal(0, w1.Cloaked);
+        Assert.Equal(0, w2.Cloaked);
+        Assert.Equal("ws1", manager.WorkspaceOf(w1.Hwnd));
+        Assert.Equal("ws1", manager.WorkspaceOf(w2.Hwnd));
+        Assert.DoesNotContain(backend.Calls, c => c.Cloak);
+    }
+
+    [Fact]
     public void Manager_SafeStartDisablesCloaking()
     {
         var backend = new FakeBackend();
