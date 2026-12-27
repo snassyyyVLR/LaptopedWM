@@ -21,6 +21,10 @@ internal sealed partial class OverlayForm
     private NativeMethods.WINDOWPLACEMENT _promotedPlacement;
     private bool _hasPromotedPlacement;
     private Vector2 _promotedTileCenter; // client-space tile centre when promoted (motion check)
+    // Settled zoom of the last canvas open: promotion requires zooming in beyond it, so opening
+    // Alt+Tab on a large window (whose focus zoom is already >= 0.8) does not pop the real window
+    // up by itself.
+    private float _promoteZoomBaseline;
 
     private const float PromoteZoomMin = 0.80f;
     private const float PromoteMoveTolerance = 4f;
@@ -63,7 +67,10 @@ internal sealed partial class OverlayForm
             return;
 
         WindowItem it = _items[_selected];
-        if (_camera.Zoom < PromoteZoomMin || !IsPromotable(it)) return;
+        // Zoomed in beyond the opening zoom (so opening the canvas on a large window does not
+        // promote by itself) and at least PromoteZoomMin.
+        float minZoom = MathF.Max(PromoteZoomMin, _promoteZoomBaseline * 1.06f);
+        if (_camera.Zoom < minZoom || !IsPromotable(it)) return;
 
         var view = new Rectangle(0, 0, Math.Max(1, ClientSize.Width), Math.Max(1, ClientSize.Height));
         Vector2 c = TileScreenCenter(it);

@@ -2311,6 +2311,7 @@ internal sealed partial class OverlayForm : Form
         _hook.OverlayOpen = true;
         SetTouchpadActive(true);
         BroadcastOverviewOpened();
+        _promoteZoomBaseline = _camera.TargetZoom;
     }
 
     private void StealForeground()
