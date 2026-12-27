@@ -247,6 +247,9 @@ internal sealed partial class OverlayForm
         long wp = wParam.ToInt64();
         int delta = unchecked((short)((wp >> 16) & 0xFFFF)); // high word, signed
         if (delta == 0) return false;
+        // Wheel pan/zoom over the canvas counts as canvas interaction: take keyboard focus back
+        // from a focused app so it reverts to its preview instead of staying promoted.
+        ReturnFocusToOverlayForCanvasInput();
 
         // lParam: screen coordinates as signed 16-bit x/y.
         long lp = lParam.ToInt64();
@@ -298,6 +301,7 @@ internal sealed partial class OverlayForm
         if (!float.IsFinite(screenDelta.X) || !float.IsFinite(screenDelta.Y)) return;
         if (screenDelta.LengthSquared() < 1e-6f) return;
 
+        ReturnFocusToOverlayForCanvasInput();
         _camera.PanByScreen(screenDelta); // also clears any camera pan velocity in progress
 
         long now = Stopwatch.GetTimestamp();
@@ -407,6 +411,7 @@ internal sealed partial class OverlayForm
             if (!float.IsFinite(factor) || factor <= 0f) return;
             Vector2 a = ResolveZoomAnchor(anchor);
             TouchpadDebug.WriteZoom($"zoom anchor=({anchor.X:0.#},{anchor.Y:0.#})->({a.X:0.#},{a.Y:0.#}) scale={scale:0.####} factor={factor:0.####}");
+            ReturnFocusToOverlayForCanvasInput();
             _camera.ZoomAt(a, factor);
             if (factor > 1.0001f) ArmPromotion();
             CancelPanMomentum();

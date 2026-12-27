@@ -208,6 +208,21 @@ internal sealed partial class OverlayForm
         Log.Write($"follow-foreground: hwnd=0x{it.Hwnd:X}");
     }
 
+    /// <summary>
+    /// The user panned/zoomed the canvas while an app window still owns the foreground (the
+    /// overlay receives wheel input under the hovering pointer). Bring keyboard focus back to the
+    /// canvas so the focused app reverts to its tile preview instead of being followed (and popped
+    /// forward again) by AlwaysOpenFollowForeground.
+    /// </summary>
+    private void ReturnFocusToOverlayForCanvasInput()
+    {
+        if (!_open || _committing) return;
+        if (NativeMethods.GetForegroundWindow() == Handle) return;
+        ClearCanvasRaised();
+        try { WindowScanner.Activate(Handle); } catch { }
+        UpdatePromotedKeyRouting();
+    }
+
     private void EnsureForegroundWindowAboveCanvas(IntPtr root)
     {
         if (root == IntPtr.Zero || root == Handle) { ClearCanvasRaised(); return; }
