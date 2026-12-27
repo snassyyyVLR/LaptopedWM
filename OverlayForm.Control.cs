@@ -51,6 +51,12 @@ internal sealed partial class OverlayForm
 
     private void DisposeControlChannel()
     {
+        try
+        {
+            if (_control != null && _control.HasSubscribers && _reportedBackgroundId != null)
+                BroadcastControl(new JsonObject { ["event"] = "desktop.background", ["id"] = null });
+        }
+        catch { }
         try { _controlTimer?.Stop(); _controlTimer?.Dispose(); } catch { }
         try
         {
@@ -69,7 +75,40 @@ internal sealed partial class OverlayForm
     private void ControlTick()
     {
         try { _wmCloak?.Reconcile(); } catch (Exception ex) { Log.Ex("Control.Tick.Reconcile", ex); }
+        ReportBackgroundChangeIfNeeded();
         ControlInventoryTick();
+    }
+
+    private string? _reportedBackgroundId;
+    private bool _backgroundReportInitialized;
+
+    private static string? CurrentBackgroundId()
+    {
+        string palette = CanvasShaders.Resolve(AppTheme);
+        if (palette.Length == 0) return null;
+        return palette == CanvasShaders.MidnightViolet
+            ? "@default/wallpaper-midnight-violet"
+            : "@default/wallpaper-rose-quartz";
+    }
+
+    private JsonObject? BackgroundPayload()
+    {
+        string? id = CurrentBackgroundId();
+        return id == null ? null : new JsonObject { ["id"] = id };
+    }
+
+    private void ReportBackgroundChangeIfNeeded()
+    {
+        string? id = CurrentBackgroundId();
+        if (_backgroundReportInitialized && id == _reportedBackgroundId) return;
+        _backgroundReportInitialized = true;
+        _reportedBackgroundId = id;
+        if (_control == null || !_control.HasSubscribers) return;
+        BroadcastControl(new JsonObject
+        {
+            ["event"] = "desktop.background",
+            ["id"] = id == null ? null : JsonValue.Create(id),
+        });
     }
 
     /// <summary>Called on a pipe thread: ping is answered inline; everything else runs on the UI
@@ -193,6 +232,8 @@ internal sealed partial class OverlayForm
             ["cloaking"] = _wmCloak?.CloakingEnabled ?? true,
             ["protocol"] = ControlPipe.ProtocolVersion,
             ["version"] = typeof(OverlayForm).Assembly.GetName().Version?.ToString() ?? "",
+            ["persistent"] = _alwaysOpen,
+            ["background"] = BackgroundPayload(),
         };
         if (_wmCloak != null)
         {
@@ -331,6 +372,8 @@ internal sealed partial class OverlayForm
             ["event"] = "overview.opened",
             ["monitor"] = MonitorDeviceNameFor(_overlayMonitorBounds),
             ["bounds"] = RectJson(_overlayMonitorBounds),
+            ["persistent"] = _alwaysOpen,
+            ["background"] = BackgroundPayload(),
         });
     }
 

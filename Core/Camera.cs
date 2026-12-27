@@ -5,6 +5,8 @@ namespace LaptopedWM.Core;
 internal sealed class Camera
 {
     public Vector2 Viewport;
+    /// <summary>Offset from the viewport centre where the camera centre is drawn (e.g. below a top bar safe area).</summary>
+    public Vector2 ViewCenterOffset;
     public float Zoom = 1f;
     public Vector2 Center;
 
@@ -50,11 +52,11 @@ internal sealed class Camera
         _targetZoom = Math.Clamp(zoom, MinZoom, MaxZoom);
     }
 
-    public Vector2 WorldToScreen(Vector2 world) => (world - Center) * Zoom + Viewport * 0.5f;
-    public Vector2 ScreenToWorld(Vector2 screen) => (screen - Viewport * 0.5f) / Zoom + Center;
+    public Vector2 WorldToScreen(Vector2 world) => (world - Center) * Zoom + Viewport * 0.5f + ViewCenterOffset;
+    public Vector2 ScreenToWorld(Vector2 screen) => (screen - Viewport * 0.5f - ViewCenterOffset) / Zoom + Center;
 
     private Vector2 ScreenToWorldTarget(Vector2 screen) =>
-        (screen - Viewport * 0.5f) / _targetZoom + _targetCenter;
+        (screen - Viewport * 0.5f - ViewCenterOffset) / _targetZoom + _targetCenter;
 
     private void CancelTween()
     {
@@ -98,7 +100,7 @@ internal sealed class Camera
         _targetCenter += before - after;
     }
 
-    public void ZoomStep(float factor) => ZoomAt(Viewport * 0.5f, factor);
+    public void ZoomStep(float factor) => ZoomAt(Viewport * 0.5f + ViewCenterOffset, factor);
 
     public void TweenTo(Vector2 center, float zoom, float duration, bool easeOut = false, float easeOutPower = 5f)
     {
@@ -213,5 +215,5 @@ internal sealed class Camera
     public Matrix3x2 WorldMatrix =>
         Matrix3x2.CreateTranslation(-Center) *
         Matrix3x2.CreateScale(Zoom) *
-        Matrix3x2.CreateTranslation(Viewport * 0.5f);
+        Matrix3x2.CreateTranslation(Viewport * 0.5f + ViewCenterOffset);
 }

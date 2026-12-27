@@ -2268,7 +2268,7 @@ internal sealed partial class OverlayForm : Form
         Rectangle keep = MonitorGeometry.RetainOverlayMonitorBounds(_overlayMonitorBounds, Bounds);
         if (Bounds != keep) Bounds = keep;
         if (!_open || ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
-        _camera.Viewport = new Vector2(ClientSize.Width, ClientSize.Height);
+        SyncCameraViewportToSafeArea();
         _renderer?.Resize(ClientSize.Width, ClientSize.Height);
         ApplySafeArea();
         _renderDirty = true;
@@ -2332,7 +2332,7 @@ internal sealed partial class OverlayForm : Form
         _renderDirty = true;
         _lastRenderTicks = 0;
 
-        _camera.Viewport = new Vector2(ClientSize.Width, ClientSize.Height);
+        SyncCameraViewportToSafeArea();
         bool zoomedOut = false;
         _spawnFade = 1f;
         if (_spawnOpen && _items.Count > 0)
@@ -2739,30 +2739,42 @@ internal sealed partial class OverlayForm : Form
         }
         _safeTopPx = top;
         _safeBottomPx = bottom;
+        SyncCameraViewportToSafeArea();
         _renderer.SetSafeArea(top, bottom);
-        ApplyTopExclusionRegion(top);
+        ApplyCanvasRegion(top, bottom);
     }
 
-    private int _regionTopInset = -1;
+    /// <summary>Camera maps world coordinates into the visible canvas area (between the shell top/bottom safe areas), so centred tiles/windows sit in the middle of what is actually visible.</summary>
+    private void SyncCameraViewportToSafeArea()
+    {
+        float w = Math.Max(1, ClientSize.Width), h = Math.Max(1, ClientSize.Height);
+        float top = Math.Max(0f, _safeTopPx), bottom = Math.Max(0f, _safeBottomPx);
+        float visH = Math.Max(1f, h - top - bottom);
+        _camera.ViewCenterOffset = new Vector2(0f, top);
+        _camera.Viewport = new Vector2(w, visH);
+    }
 
-    /// <summary>Keeps the always-open desktop canvas from covering the shell's top bar (e.g. the
-    /// LaptopedUI toolbar, which reserves the top of the work area): the overlay window's region
-    /// starts below the top inset so the bar stays visible and clickable.</summary>
-    private void ApplyTopExclusionRegion(float topInset)
+    private int _regionTop = -1, _regionBottom = -1;
+
+    /// <summary>Carves the shell's reserved strips out of the always-open desktop canvas: the top
+    /// bar (WorkArea top inset) and any dock strip reported via set-dock-rect / the bottom WorkArea
+    /// inset stay visible and clickable instead of being covered by the overlay window.</summary>
+    private void ApplyCanvasRegion(float topInset, float bottomInset)
     {
         if (!IsHandleCreated) return;
-        int inset = (int)MathF.Round(MathF.Max(0f, topInset));
-        if (inset == _regionTopInset) return;
-        _regionTopInset = inset;
-        if (inset <= 0)
+        int w = Math.Max(1, ClientSize.Width), h = Math.Max(1, ClientSize.Height);
+        int top = (int)MathF.Round(MathF.Max(0f, topInset));
+        int bottom = (int)MathF.Round(MathF.Max(0f, bottomInset));
+        if (top + bottom >= h) { top = 0; bottom = 0; }
+        if (top == _regionTop && bottom == _regionBottom) return;
+        _regionTop = top;
+        _regionBottom = bottom;
+        if (top <= 0 && bottom <= 0)
         {
             NativeMethods.SetWindowRgn(Handle, IntPtr.Zero, true);
             return;
         }
-        int w = Math.Max(1, ClientSize.Width), h = Math.Max(1, ClientSize.Height);
-        if (inset >= h) inset = 0;
-        if (inset <= 0) { NativeMethods.SetWindowRgn(Handle, IntPtr.Zero, true); return; }
-        IntPtr rgn = NativeMethods.CreateRectRgn(0, inset, w, h);
+        IntPtr rgn = NativeMethods.CreateRectRgn(0, top, w, h - bottom);
         if (rgn == IntPtr.Zero) return;
         if (NativeMethods.SetWindowRgn(Handle, rgn, true) == 0) NativeMethods.DeleteObject(rgn);
     }
@@ -4809,7 +4821,7 @@ internal sealed partial class OverlayForm : Form
         base.OnResize(e);
         if (_open && _renderer != null && ClientSize.Width > 0 && ClientSize.Height > 0)
         {
-            _camera.Viewport = new Vector2(ClientSize.Width, ClientSize.Height);
+            SyncCameraViewportToSafeArea();
             _renderer.Resize(ClientSize.Width, ClientSize.Height);
             ApplySafeArea();
         }
