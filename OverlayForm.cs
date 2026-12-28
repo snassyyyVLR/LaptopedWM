@@ -3905,6 +3905,7 @@ internal sealed partial class OverlayForm : Form
             _camera.Step(dt);
             StepTouchpad(dt);
             StepEdgePan(dt);
+            try { SyncPromotedWindowGeometry(); } catch (Exception ex) { Core.Log.Ex("SyncPromotedWindowGeometry", ex); }
             SyncZoomPreviewScale();
             StepTileSlides(dt);
             float commitFade = _committing ? Math.Clamp(_commitElapsed / CommitDuration, 0f, 1f) : 0f;

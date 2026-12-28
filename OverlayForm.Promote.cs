@@ -321,7 +321,7 @@ internal sealed partial class OverlayForm
             new Vector2(Math.Max(1, ClientSize.Width), Math.Max(1, ClientSize.Height)),
             EdgePanMath.DefaultZone, EdgePanMath.DefaultMaxSpeed, _safeTopPx, _safeBottomPx);
         long nowTicks = _clock.ElapsedTicks;
-        double dt = _dragPanLastTicks == 0 ? 0.0 : (nowTicks - _dragPanLastTicks) / (double)Stopwatch.Frequency;
+        double dt = _dragPanLastTicks == 0 ? 0.0 : (nowTicks - _dragPanLastTicks) / (double)System.Diagnostics.Stopwatch.Frequency;
         _dragPanLastTicks = nowTicks;
         if (vel.LengthSquared() > 1f && dt > 0.0 && dt <= 0.1)
         {
@@ -379,6 +379,57 @@ internal sealed partial class OverlayForm
                     NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
         }
         catch { }
+    }
+
+    private NativeMethods.RECT _lastPromotedFrameRect;
+    private bool _hasLastPromotedRect;
+
+    /// <summary>
+    /// While the focused real window is moved or resized by the user, its canvas tile follows the
+    /// window (world position/size mapped from the live screen rect) and the saved placement is
+    /// updated, so the canvas preview never lags behind or duplicates the real window.
+    /// </summary>
+    private void SyncPromotedWindowGeometry()
+    {
+        if (!_open || _promotedHwnd == IntPtr.Zero || _committing || _opening || _settings != null) return;
+        IntPtr hwnd = _promotedHwnd;
+        if (!NativeMethods.IsWindow(hwnd) || NativeMethods.IsIconic(hwnd) || NativeMethods.IsZoomed(hwnd)) return;
+        NativeMethods.RECT frame;
+        if (NativeMethods.GetExtendedFrameBounds(hwnd, out NativeMethods.RECT efb) && efb.Width > 0 && efb.Height > 0)
+            frame = efb;
+        else if (!NativeMethods.GetWindowRect(hwnd, out frame)) return;
+        if (frame.Width <= 0 || frame.Height <= 0) return;
+        if (_hasLastPromotedRect && frame.Left == _lastPromotedFrameRect.Left && frame.Top == _lastPromotedFrameRect.Top &&
+            frame.Right == _lastPromotedFrameRect.Right && frame.Bottom == _lastPromotedFrameRect.Bottom)
+            return;
+        bool firstSample = !_hasLastPromotedRect;
+        _lastPromotedFrameRect = frame;
+        _hasLastPromotedRect = true;
+        if (firstSample) return;
+
+        int idx = _selected >= 0 && _selected < _items.Count && _items[_selected].Hwnd == hwnd
+            ? _selected
+            : _items.FindIndex(i => !i.IsOtherDesktop && i.Hwnd == hwnd);
+        if (idx < 0) return;
+        WindowItem it = _items[idx];
+        Point origin = PointToScreen(Point.Empty);
+        Vector2 wtl = _camera.ScreenToWorld(new Vector2(frame.Left - origin.X, frame.Top - origin.Y));
+        Vector2 wbr = _camera.ScreenToWorld(new Vector2(frame.Right - origin.X, frame.Bottom - origin.Y));
+        it.WorldPos = wtl;
+        it.WorldSize = new Vector2(MathF.Max(64f, wbr.X - wtl.X), MathF.Max(64f, wbr.Y - wtl.Y));
+        SavedSizes[it.AppKey] = new Vector2(frame.Width, frame.Height);
+        Remember(it);
+        _promotedTileCenter = TileScreenCenter(it);
+        // Keep the moved/resized placement so demoting leaves the window where the user put it
+        // (no snap back, no duplicated old position).
+        try
+        {
+            var wp = new NativeMethods.WINDOWPLACEMENT { length = Marshal.SizeOf<NativeMethods.WINDOWPLACEMENT>() };
+            if (NativeMethods.GetWindowPlacement(hwnd, ref wp)) { _promotedPlacement = wp; _hasPromotedPlacement = true; }
+        }
+        catch { }
+        _renderDirty = true;
+        Log.Write($"follow-window: hwnd=0x{hwnd:X} rect={frame.Left},{frame.Top},{frame.Width}x{frame.Height}");
     }
 
     private void EnsureForegroundWindowAboveCanvas(IntPtr root)
@@ -497,6 +548,7 @@ internal sealed partial class OverlayForm
 
             _promotedHwnd = hwnd;
             _promotedTileCenter = clientCenter;
+            _hasLastPromotedRect = false;
             Log.Write($"promote: hwnd=0x{hwnd:X} zoom={_camera.Zoom:0.###}");
             NativeMethods.SetWindowPos(hwnd, NativeMethods.HWND_TOPMOST, x - padL, y - padT,
                 Math.Max(1, frame.Width + padL + padR), Math.Max(1, frame.Height + padT + padB),
@@ -518,6 +570,7 @@ internal sealed partial class OverlayForm
         IntPtr hwnd = _promotedHwnd;
         if (hwnd == IntPtr.Zero) return;
         _promotedHwnd = IntPtr.Zero;
+        _hasLastPromotedRect = false;
         ClearDragDropTarget();
         if (_hook != null) _hook.NavKeysPassThrough = false;
         Log.Write($"demote: hwnd=0x{hwnd:X} restore={restore}");
