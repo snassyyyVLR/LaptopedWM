@@ -73,6 +73,7 @@ internal sealed partial class OverlayForm
                               IsPromotable(current!, allowPromotedMaximized: true);
             if (stillValid)
             {
+                if (_fileDragActive) return; // canvas may edge-pan under the focused window while dragging a file
                 Vector2 center = TileScreenCenter(current!);
                 if ((center - _promotedTileCenter).Length() <= PromoteMoveTolerance) return;
             }
@@ -288,6 +289,8 @@ internal sealed partial class OverlayForm
     }
 
     private IntPtr _dragDropTargetHwnd;
+    private bool _fileDragActive;
+    private long _dragPanLastTicks;
 
     /// <summary>
     /// File/folder drag-and-drop between windows: while a drag starts in the focused real window
@@ -308,9 +311,23 @@ internal sealed partial class OverlayForm
         if (fgRoot == IntPtr.Zero) fgRoot = fg;
         bool sourceActive = leftDown && (fg == _promotedHwnd || fgRoot == _promotedHwnd ||
             (fg != IntPtr.Zero && WindowScanner.ProcessIdOf(fg) == WindowScanner.ProcessIdOf(_promotedHwnd)));
-        if (!sourceActive) { ClearDragDropTarget(); return; }
+        _fileDragActive = sourceActive;
+        if (!sourceActive) { _dragPanLastTicks = 0; ClearDragDropTarget(); return; }
 
         Point screen = Cursor.Position;
+        // Edge-pan the canvas while dragging a file, like a window/tile drag does.
+        Point client = PointToClient(screen);
+        Vector2 vel = EdgePanMath.ScreenVelocity(new Vector2(client.X, client.Y),
+            new Vector2(Math.Max(1, ClientSize.Width), Math.Max(1, ClientSize.Height)),
+            EdgePanMath.DefaultZone, EdgePanMath.DefaultMaxSpeed, _safeTopPx, _safeBottomPx);
+        long nowTicks = _clock.ElapsedTicks;
+        double dt = _dragPanLastTicks == 0 ? 0.0 : (nowTicks - _dragPanLastTicks) / (double)Stopwatch.Frequency;
+        _dragPanLastTicks = nowTicks;
+        if (vel.LengthSquared() > 1f && dt > 0.0 && dt <= 0.1)
+        {
+            _camera.PanImmediate(vel * (float)dt);
+            _renderDirty = true;
+        }
         // Once a target is raised, keep it while the pointer is anywhere over its window so a
         // drop on any part of it (not just the small canvas tile) lands there.
         if (_dragDropTargetHwnd != IntPtr.Zero &&
@@ -325,8 +342,8 @@ internal sealed partial class OverlayForm
             ClearDragDropTarget(); // still dragging inside the source window
             return;
         }
-        Point client = PointToClient(screen);
-        int idx = HitTest(client);
+        Point client2 = PointToClient(screen);
+        int idx = HitTest(client2);
         IntPtr want = IntPtr.Zero;
         if (idx >= 0 && idx < _items.Count)
         {
