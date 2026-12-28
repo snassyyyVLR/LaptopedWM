@@ -16,6 +16,10 @@ namespace LaptopedWM;
 internal sealed partial class OverlayForm
 {
     private IntPtr _promotedHwnd;
+    // Keep-view promotion (directional switch): the window stays at its own desktop placement,
+    // topmost over the canvas, with the canvas view untouched. Unlike tile promotion it is not
+    // tied to the tile's screen position and may be a maximized window.
+    private bool _promotedKeepView;
     private bool _promotedKeepOnHide;
     private NativeMethods.WINDOWPLACEMENT _promotedPlacement;
     private bool _hasPromotedPlacement;
@@ -146,10 +150,11 @@ internal sealed partial class OverlayForm
             bool stillValid = current != null && current.Hwnd == _promotedHwnd && !Drilled && !_opening &&
                               !_camera.IsSettling && !_mouseDown && _tileDrag < 0 && _tileResize < 0 &&
                               !_draw.Active && _editingPin == null && _settings == null &&
-                              IsPromotable(current!, allowPromotedMaximized: true);
+                              (_promotedKeepView || IsPromotable(current!, allowPromotedMaximized: true));
             if (stillValid)
             {
                 if (_fileDragActive) return; // canvas may edge-pan under the focused window while dragging a file
+                if (_promotedKeepView) return; // shown at its desktop placement, not tied to the tile center
                 Vector2 center = TileScreenCenter(current!);
                 if ((center - _promotedTileCenter).Length() <= PromoteMoveTolerance) return;
             }
@@ -552,12 +557,14 @@ internal sealed partial class OverlayForm
                 // Show the window above the canvas where it already sits on the desktop (no move,
                 // no camera change): the canvas / WM UI stays visible around it.
                 _promotedHwnd = hwnd;
+                _promotedKeepView = true;
                 _promotedTileCenter = clientCenter;
                 _hasLastPromotedRect = false;
                 RaiseTopMost(hwnd);
                 Log.Write($"promote: hwnd=0x{hwnd:X} keep-view zoom={_camera.Zoom:0.###}");
                 return;
             }
+            _promotedKeepView = false;
             if (hwnd != _promotedHwnd) RaiseTopMost(hwnd);
 
             if (NativeMethods.IsZoomed(hwnd))
@@ -619,6 +626,7 @@ internal sealed partial class OverlayForm
         IntPtr hwnd = _promotedHwnd;
         if (hwnd == IntPtr.Zero) return;
         _promotedHwnd = IntPtr.Zero;
+        _promotedKeepView = false;
         _hasLastPromotedRect = false;
         ClearDragDropTarget();
         if (_hook != null) _hook.NavKeysPassThrough = false;
