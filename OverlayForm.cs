@@ -3810,6 +3810,9 @@ internal sealed partial class OverlayForm : Form
     {
         if (_promotedHwnd != IntPtr.Zero) return true;
         if (_pauseCapturesForFullscreen) return true;
+        // Battery saver (or the laptop on battery with auto saver): keep the shader frozen on
+        // its snapshot too — no phase bakes while saving power.
+        if (IsBatterySaverActive()) return true;
         IntPtr fg = NativeMethods.GetForegroundWindow();
         if (fg == IntPtr.Zero) return false;
         IntPtr root = NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT);
@@ -4014,7 +4017,7 @@ internal sealed partial class OverlayForm : Form
                 {
                     _shaderPausedLogged = shaderPausedNow;
                     Log.Write(shaderPausedNow
-                        ? "shader: paused (window focused) -> static snapshot"
+                        ? "shader: paused -> static snapshot"
                         : "shader: resumed (canvas focused)");
                 }
                 _renderer.PauseShaderAnimation = shaderPausedNow;

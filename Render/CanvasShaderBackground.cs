@@ -19,8 +19,8 @@ namespace LaptopedWM.Render;
 /// <see cref="CanvasPhases.Count"/> frames (u_time = 2*PI*phase/Count, 5 s per phase). Each
 /// 512x512 canvas chunk is baked once per phase on the GPU and cached as a D2D bitmap; drawing
 /// crossfades phase i into phase i+1 with two blits, so there is no per-frame shader cost.
-/// Phase i+2 is pre-baked a few chunks per frame during the current phase so the 5 s phase
-/// change never stalls. Panning and zooming only blit cached chunks under the camera transform
+/// Phase i+2 is pre-baked one chunk per frame during the current phase so the phase change
+/// never stalls and no burst of shader work happens at once. Panning and zooming only blit cached chunks under the camera transform
 /// — no repetition as far as you pan. Zoomed-out views bake coarser chunks (LOD) so the cached
 /// area stays proportional to the screen instead of the visible world.
 /// </summary>
@@ -39,8 +39,8 @@ internal sealed class CanvasShaderBackground : IDisposable
     // Negative LODs bake supersampled chunks (2^k texels per canvas px) so the shader stays
     // sharp when the canvas is zoomed in past 100%.
     private const int MinLod = -3;
-    // Chunks of the upcoming phase baked per EnsureVisible call (spread over the 5 s phase).
-    private const int PhasePrefetchBudget = 2;
+    // Chunks of the upcoming phase baked per EnsureVisible call (spread over the phase).
+    private const int PhasePrefetchBudget = 1;
 
     private readonly ID3D11Device _device;
     private readonly ID3D11DeviceContext _ctx;
@@ -116,7 +116,7 @@ internal sealed class CanvasShaderBackground : IDisposable
             x0 = mx - 2; x1 = mx + 2; y0 = my - 2; y1 = my + 2;
         }
 
-        CanvasPhases.At(seconds, out int phase, out _);
+        CanvasPhases.At(seconds, out int phase, out float phaseBlend);
         int next = CanvasPhases.Next(phase);
         int afterNext = CanvasPhases.Next(next);
 
@@ -132,9 +132,9 @@ internal sealed class CanvasShaderBackground : IDisposable
             }
         }
 
-        // Pre-bake the phase after next a few chunks per frame, so the 5 s phase change has
-        // nothing left to bake all at once.
-        int budget = PhasePrefetchBudget;
+        // Pre-bake the phase after next one chunk per frame (two if the phase is already past
+        // halfway and a slow render cadence left chunks to go), so nothing bursts at the change.
+        int budget = phaseBlend > 0.5f ? PhasePrefetchBudget + 1 : PhasePrefetchBudget;
         for (int cy = y0; cy <= y1 && budget > 0; cy++)
         {
             for (int cx = x0; cx <= x1 && budget > 0; cx++)
@@ -506,8 +506,6 @@ static const float SCALE = 1.0 / 430.0;
 static const float WARP = 1.35;
 static const float STREAK = 0.42;
 static const float FIL_SCALE = 9.0;
-static const int OCT_BODY = 5;
-static const int OCT_FIL = 5;
 static const float VEIN_FREQ = 26.0;
 static const float VEIN_AMT = 0.22;
 static const float THREAD_AMT = 0.40;
@@ -556,38 +554,48 @@ float2 rot2(float2 p)
     return float2(0.80 * p.x - 0.60 * p.y, 0.60 * p.x + 0.80 * p.y);
 }
 
-float fbm(float2 p, int oct)
+float fbm2(float2 p)
 {
-    float v = 0.0;
-    float a = 0.5;
-    float norm = 0.0;
-    [loop]
-    for (int i = 0; i < 5; i++)
-    {
-        if (i >= oct) break;
-        v += a * noise(p);
-        norm += a;
-        p = rot2(p) * 2.03;
-        a *= 0.5;
-    }
-    return v / norm;
+    float v = 0.5 * noise(p);
+    p = rot2(p) * 2.03;
+    v += 0.25 * noise(p);
+    return v * 1.33333333; // 1 / 0.75
 }
 
-float turb(float2 p, int oct)
+float fbm3(float2 p)
 {
-    float v = 0.0;
-    float a = 0.5;
-    float norm = 0.0;
-    [loop]
-    for (int i = 0; i < 4; i++)
-    {
-        if (i >= oct) break;
-        v += a * abs(noise(p) - 0.5) * 2.0;
-        norm += a;
-        p = rot2(p) * 2.07;
-        a *= 0.5;
-    }
-    return v / norm;
+    float v = 0.5 * noise(p);
+    p = rot2(p) * 2.03;
+    v += 0.25 * noise(p);
+    p = rot2(p) * 2.03;
+    v += 0.125 * noise(p);
+    return v * 1.14285714; // 1 / 0.875
+}
+
+float fbm5(float2 p)
+{
+    float v = 0.5 * noise(p);
+    p = rot2(p) * 2.03;
+    v += 0.25 * noise(p);
+    p = rot2(p) * 2.03;
+    v += 0.125 * noise(p);
+    p = rot2(p) * 2.03;
+    v += 0.0625 * noise(p);
+    p = rot2(p) * 2.03;
+    v += 0.03125 * noise(p);
+    return v * 1.03225806; // 1 / 0.96875
+}
+
+float turb4(float2 p)
+{
+    float v = 0.5 * abs(noise(p) * 2.0 - 1.0);
+    p = rot2(p) * 2.07;
+    v += 0.25 * abs(noise(p) * 2.0 - 1.0);
+    p = rot2(p) * 2.07;
+    v += 0.125 * abs(noise(p) * 2.0 - 1.0);
+    p = rot2(p) * 2.07;
+    v += 0.0625 * abs(noise(p) * 2.0 - 1.0);
+    return v * 1.06666667; // 1 / 0.9375
 }
 
 float3 palette(float t)
@@ -615,20 +623,23 @@ float4 PSMain(VSOut i) : SV_Target
     // LaptopedUI's time loop: u_time is in radians and everything is 2*PI-periodic.
     float2 flow = float2(cos(u_time), sin(u_time)) * 0.5;
 
-    float density = fbm(p * 0.16 + 3.71 + flow * 0.5, 2);
+    float density = fbm2(p * 0.16 + 3.71 + flow * 0.5);
 
-    float wx = fbm(p + float2(1.7, 9.2) + flow, 3);
-    float wy = fbm(p + float2(8.3, 2.8) + flow.yx, 3);
+    float wx = fbm3(p + float2(1.7, 9.2) + flow);
+    float wy = fbm3(p + float2(8.3, 2.8) + flow.yx);
     float2 q = p + float2(wx, wy) * (WARP * (1.0 + 0.3 * sin(u_time)));
 
     q *= float2(1.0 + STREAK, 1.0 - STREAK * 0.55);
 
-    float body = fbm(q + 4.6 + flow, OCT_BODY);
-    float fil = turb(q * FIL_SCALE + 11.0, OCT_FIL);
+    float body = fbm5(q + 4.6 + flow);
+    float fil = turb4(q * FIL_SCALE + 11.0);
     float thread = ss(0.21, 0.02, fil);
 
     float band = 0.5 + 0.5 * sin((body + fil * 0.30) * VEIN_FREQ + density * 5.0);
-    float vein = pow(band, 11.0);
+    // band^11 via multiplications (pow is a transcendental, ~10-20x the cost).
+    float b2 = band * band;
+    float b4 = b2 * b2;
+    float vein = b4 * b4 * b2 * band;
 
     float u = TONE_A * density + TONE_B * body;
     float x = clamp((u - TONE_MID) * TONE_SLOPE, -3.0, 3.0);
