@@ -613,17 +613,17 @@ float4 PSMain(VSOut i) : SV_Target
     float2 p = float2(0.94 * canvas.x + 0.34 * canvas.y, -0.34 * canvas.x + 0.94 * canvas.y) * SCALE;
 
     // LaptopedUI's time loop: u_time is in radians and everything is 2*PI-periodic.
-    float2 flow = float2(cos(u_time), sin(u_time)) * 0.25;
+    float2 flow = float2(cos(u_time), sin(u_time)) * 0.5;
 
-    float density = fbm(p * 0.16 + 3.71 + flow * 0.35, 2);
+    float density = fbm(p * 0.16 + 3.71 + flow * 0.5, 2);
 
     float wx = fbm(p + float2(1.7, 9.2) + flow, 3);
     float wy = fbm(p + float2(8.3, 2.8) + flow.yx, 3);
-    float2 q = p + float2(wx, wy) * WARP;
+    float2 q = p + float2(wx, wy) * (WARP * (1.0 + 0.3 * sin(u_time)));
 
     q *= float2(1.0 + STREAK, 1.0 - STREAK * 0.55);
 
-    float body = fbm(q + 4.6 + flow * 0.55, OCT_BODY);
+    float body = fbm(q + 4.6 + flow, OCT_BODY);
     float fil = turb(q * FIL_SCALE + 11.0, OCT_FIL);
     float thread = ss(0.21, 0.02, fil);
 

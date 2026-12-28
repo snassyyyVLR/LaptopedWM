@@ -4,14 +4,14 @@ namespace LaptopedWM.Core;
 
 /// <summary>
 /// Phase timing for the animated canvas-shader background, matching LaptopedUI's shell playback:
-/// the u_time loop is sampled at 10 phases (u_time = 2*PI*phase/10, one phase every 5 s, 50 s
-/// full cycle) and adjacent phases are crossfaded linearly. Wall-clock anchored (not drift: the
+/// the u_time loop is sampled at 16 phases (u_time = 2*PI*phase/16, one phase every 3 s, 48 s
+/// full cycle) and adjacent phases are crossfaded linearly. Wall-clock anchored (no drift: the
 /// shell's phase animation replaced the earlier translate/scale drift).
 /// </summary>
 internal static class CanvasPhases
 {
-    public const int Count = 10;
-    public const double PhaseSeconds = 5.0;
+    public const int Count = 16;
+    public const double PhaseSeconds = 3.0;
     public const double PeriodSeconds = Count * PhaseSeconds;
 
     public static double NowSeconds => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;

@@ -6,35 +6,35 @@ namespace LaptopedWM.Tests;
 public class CanvasPhasesTests
 {
     [Fact]
-    public void At_StepsThroughTenPhasesEvery5Seconds()
+    public void At_StepsThroughSixteenPhasesEvery3Seconds()
     {
         CanvasPhases.At(0, out int p, out float b);
         Assert.Equal(0, p);
         Assert.Equal(0f, b, 4);
 
-        CanvasPhases.At(2.5, out p, out b);
+        CanvasPhases.At(1.5, out p, out b);
         Assert.Equal(0, p);
         Assert.Equal(0.5f, b, 4);
 
-        CanvasPhases.At(5, out p, out b);
+        CanvasPhases.At(3, out p, out b);
         Assert.Equal(1, p);
         Assert.Equal(0f, b, 4);
 
         CanvasPhases.At(45, out p, out b);
-        Assert.Equal(9, p);
+        Assert.Equal(15, p);
         Assert.Equal(0f, b, 4);
 
-        CanvasPhases.At(47.5, out p, out b);
-        Assert.Equal(9, p);
+        CanvasPhases.At(46.5, out p, out b);
+        Assert.Equal(15, p);
         Assert.Equal(0.5f, b, 4);
 
-        // 50 s loop wraps back to phase 0.
-        CanvasPhases.At(50, out p, out b);
+        // 48 s loop wraps back to phase 0.
+        CanvasPhases.At(48, out p, out b);
         Assert.Equal(0, p);
         Assert.Equal(0f, b, 4);
 
-        CanvasPhases.At(-5, out p, out b);
-        Assert.Equal(9, p);
+        CanvasPhases.At(-3, out p, out b);
+        Assert.Equal(15, p);
         Assert.Equal(0f, b, 4);
     }
 
@@ -42,9 +42,9 @@ public class CanvasPhasesTests
     public void Angle_Is2PiPeriodicOverTheLoop()
     {
         Assert.Equal(0f, CanvasPhases.Angle(0), 5);
-        Assert.Equal(MathF.PI / 5f, CanvasPhases.Angle(1), 5);
-        Assert.Equal(2f * MathF.PI * 9f / 10f, CanvasPhases.Angle(9), 5);
-        Assert.Equal(9, CanvasPhases.Next(8));
-        Assert.Equal(0, CanvasPhases.Next(9));
+        Assert.Equal(2f * MathF.PI / 16f, CanvasPhases.Angle(1), 5);
+        Assert.Equal(2f * MathF.PI * 15f / 16f, CanvasPhases.Angle(15), 5);
+        Assert.Equal(15, CanvasPhases.Next(14));
+        Assert.Equal(0, CanvasPhases.Next(15));
     }
 }

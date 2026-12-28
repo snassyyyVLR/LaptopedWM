@@ -3691,9 +3691,10 @@ internal sealed partial class OverlayForm : Form
 
     /// <summary>
     /// Switches to the nearest window in <paramref name="direction"/>: selects it and gives it
-    /// focus — focus-in-place under the always-open desktop (canvas stays behind), or the normal
-    /// commit (zoom into the tile and activate) for the standalone overlay. Only windows on the
-    /// current virtual desktop count (the shelf previews of other desktops are not switch targets).
+    /// focus. Under the always-open desktop the window is shown and focused at its own desktop
+    /// placement while the canvas view (the WM UI) stays exactly where it is — no zoom, no
+    /// full-screen takeover. For the standalone overlay it is the normal commit (zoom into the
+    /// tile, activate, close). Only windows on the current virtual desktop count.
     /// </summary>
     private bool SwitchWindowInDirection(Vector2 direction)
     {
@@ -3705,9 +3706,43 @@ internal sealed partial class OverlayForm : Form
             idx = SpatialNav.PickWrapAround(ItemCenters(), _selected, direction, IsCurrentDesktopItem);
         if (idx < 0 || idx >= _items.Count) return false;
         _selected = idx;
-        if (_alwaysOpen && _exitRequested == 0) FocusTileInPlace(idx);
+        if (_alwaysOpen && _exitRequested == 0) FocusWindowKeepView(idx);
         else BeginCommit(idx);
         return true;
+    }
+
+    /// <summary>Always-open desktop directional switch (4-finger swipe, Win+Arrow, Ctrl+Win+Arrow):
+    /// focuses the target window at its desktop placement over the canvas without touching the
+    /// camera, so the WM UI around it stays visible. Falls back to the zoomed focus-in-place for
+    /// windows that cannot be shown in place (minimized, other desktop, not promotable).</summary>
+    private void FocusWindowKeepView(int idx)
+    {
+        if (idx < 0 || idx >= _items.Count) return;
+        WindowItem it = _items[idx];
+        _selected = idx;
+        if (Drilled || it.IsOtherDesktop || it.IsMinimized || _committing || !IsPromotable(it))
+        {
+            FocusTileInPlace(idx);
+            return;
+        }
+        if (_promotedHwnd == it.Hwnd)
+        {
+            _promotedKeepOnHide = false;
+            ClearHoverState();
+            ActivateVerified(it.Hwnd);
+            UpdatePromotedKeyRouting();
+            _renderDirty = true;
+            return;
+        }
+        if (_promotedHwnd != IntPtr.Zero) DemotePromotedWindow(restore: true);
+        PromoteWindow(it, TileScreenCenter(it), keepPosition: true);
+        CompleteTutorialStep(TutorialStep.SwitchWindow);
+        ActivateVerified(it.Hwnd);
+        ClearHoverState();
+        UpdatePromotedKeyRouting();
+        _promoteArmed = false;
+        _renderDirty = true;
+        Log.Write($"focus-keep-view: hwnd=0x{it.Hwnd:X}");
     }
 
     private int FirstCurrentDesktopItem()

@@ -539,7 +539,7 @@ internal sealed partial class OverlayForm
     private Vector2 TileScreenCenter(WindowItem it) =>
         _camera.WorldToScreen(it.WorldPos + it.WorldSize * 0.5f);
 
-    private void PromoteWindow(WindowItem it, Vector2 clientCenter)
+    private void PromoteWindow(WindowItem it, Vector2 clientCenter, bool keepPosition = false)
     {
         IntPtr hwnd = it.Hwnd;
         try
@@ -547,6 +547,17 @@ internal sealed partial class OverlayForm
             var wp = new NativeMethods.WINDOWPLACEMENT { length = Marshal.SizeOf<NativeMethods.WINDOWPLACEMENT>() };
             _hasPromotedPlacement = NativeMethods.GetWindowPlacement(hwnd, ref wp);
             _promotedPlacement = wp;
+            if (keepPosition)
+            {
+                // Show the window above the canvas where it already sits on the desktop (no move,
+                // no camera change): the canvas / WM UI stays visible around it.
+                _promotedHwnd = hwnd;
+                _promotedTileCenter = clientCenter;
+                _hasLastPromotedRect = false;
+                RaiseTopMost(hwnd);
+                Log.Write($"promote: hwnd=0x{hwnd:X} keep-view zoom={_camera.Zoom:0.###}");
+                return;
+            }
             if (hwnd != _promotedHwnd) RaiseTopMost(hwnd);
 
             if (NativeMethods.IsZoomed(hwnd))
