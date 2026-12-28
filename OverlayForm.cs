@@ -3690,76 +3690,37 @@ internal sealed partial class OverlayForm : Form
     private bool IsCurrentDesktopItem(int i) => i >= 0 && i < _items.Count && !_items[i].IsOtherDesktop;
 
     /// <summary>
-    /// Switches to the nearest window in <paramref name="direction"/>: selects it and gives it
-    /// focus. Under the always-open desktop the window is shown and focused at its own desktop
-    /// placement while the canvas view (the WM UI) stays exactly where it is — no zoom, no
-    /// full-screen takeover. For the standalone overlay it is the normal commit (zoom into the
-    /// tile, activate, close). Only windows on the current virtual desktop count.
+    /// Directional window switch (4-finger swipe, Win+Arrow, Ctrl+Win+Arrow): operates in the
+    /// CANVAS, not on desktop window focus — the nearest window tile in the pan direction is
+    /// selected (current virtual desktop only, wrapping at the ends) and the camera pans to it
+    /// at the current zoom, so the WM canvas UI stays visible. Any promoted real window returns
+    /// to its tile and keyboard focus goes back to the canvas.
     /// </summary>
     private bool SwitchWindowInDirection(Vector2 direction)
     {
         if (_committing || _items.Count == 0) return false;
-        int idx = _selected >= 0 ? PickFromSelection(direction, currentDesktopOnly: true) : FirstCurrentDesktopItem();
-        // Nothing further that way: wrap to the opposite end so repeated presses/swipes visit
-        // every window on the current desktop (leftmost/rightmost/topmost/bottom-most).
-        if (idx < 0 && _selected >= 0)
-            idx = SpatialNav.PickWrapAround(ItemCenters(), _selected, direction, IsCurrentDesktopItem);
-        if (idx < 0 || idx >= _items.Count) return false;
-        _selected = idx;
-        if (_alwaysOpen && _exitRequested == 0) FocusWindowKeepView(idx);
-        else BeginCommit(idx);
-        return true;
-    }
-
-    /// <summary>Always-open desktop directional switch (4-finger swipe, Win+Arrow, Ctrl+Win+Arrow):
-    /// focuses the target window at its desktop placement over the canvas without touching the
-    /// camera, so the WM UI around it stays visible. Falls back to the zoomed focus-in-place for
-    /// windows that cannot be shown in place (minimized, other desktop, not promotable).</summary>
-    private void FocusWindowKeepView(int idx)
-    {
-        if (idx < 0 || idx >= _items.Count) return;
-        WindowItem it = _items[idx];
-        _selected = idx;
-        if (Drilled || !CanShowKeepView(it))
+        if (_selected < 0)
         {
-            FocusTileInPlace(idx);
-            return;
+            int first = FirstCurrentDesktopItem();
+            if (first < 0) return false;
+            _selected = first;
         }
-        if (_promotedHwnd == it.Hwnd)
+        else
         {
-            _promotedKeepOnHide = false;
-            ClearHoverState();
-            ActivateVerified(it.Hwnd);
-            UpdatePromotedKeyRouting();
-            _renderDirty = true;
-            return;
+            int from = _selected;
+            int idx = PickFromSelection(direction, currentDesktopOnly: true);
+            // Nothing further that way: wrap to the opposite end so repeated presses/swipes visit
+            // every window on the current desktop (leftmost/rightmost/topmost/bottom-most).
+            if (idx < 0)
+                idx = SpatialNav.PickWrapAround(ItemCenters(), from, direction, IsCurrentDesktopItem);
+            if (idx >= 0 && idx != from) _selected = idx;
         }
         if (_promotedHwnd != IntPtr.Zero) DemotePromotedWindow(restore: true);
-        // Stop any leftover pan momentum/tween at the current view: a still-settling camera
-        // would make UpdatePromotedWindow demote the keep-view window on the next frame.
-        _camera.Halt();
-        PromoteWindow(it, TileScreenCenter(it), keepPosition: true);
-        CompleteTutorialStep(TutorialStep.SwitchWindow);
-        ActivateVerified(it.Hwnd);
-        ClearHoverState();
-        UpdatePromotedKeyRouting();
-        _promoteArmed = false;
+        ReturnFocusToOverlayForCanvasInput();
+        if (_selected >= 0 && _selected < _items.Count)
+            _camera.PanTargetTo(_items[_selected].WorldCenter);
         _renderDirty = true;
-        Log.Write($"focus-keep-view: hwnd=0x{it.Hwnd:X}");
-    }
-
-    /// <summary>Whether a window can be shown at its own desktop placement above the canvas for
-    /// the keep-view directional switch. Deliberately allows maximized / monitor-covering windows
-    /// (they simply stay as they are on the desktop) — only gone / minimized / cloaked / foreign
-    /// desktop / own-process windows fall back to the zoomed focus-in-place path.</summary>
-    private static bool CanShowKeepView(WindowItem it)
-    {
-        if (it.Hwnd == IntPtr.Zero || it.IsOtherDesktop || it.IsMinimized) return false;
-        if (!NativeMethods.IsWindow(it.Hwnd) || NativeMethods.IsIconic(it.Hwnd)) return false;
-        if (WindowScanner.ProcessIdOf(it.Hwnd) == Environment.ProcessId) return false;
-        int cloaked = 0;
-        NativeMethods.DwmGetWindowAttribute(it.Hwnd, NativeMethods.DWMWA_CLOAKED, out cloaked, sizeof(int));
-        return cloaked == 0;
+        return true;
     }
 
     private int FirstCurrentDesktopItem()

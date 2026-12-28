@@ -46,15 +46,6 @@ internal sealed class Camera
         _panVel = Vector2.Zero;
     }
 
-    /// <summary>Stops any tween, flick coast or settle immediately without moving the view.</summary>
-    public void Halt()
-    {
-        _tweening = false;
-        _panVel = Vector2.Zero;
-        _targetCenter = Center;
-        _targetZoom = Zoom;
-    }
-
     private void SetTarget(Vector2 center, float zoom)
     {
         _targetCenter = center;
