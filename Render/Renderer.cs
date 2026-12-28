@@ -584,13 +584,28 @@ internal sealed class Renderer : IDisposable
         // back to the regular solid/desktop wallpaper background.
         string shaderPalette = _shaderBgBroken ? "" : CanvasShaders.Resolve(_theme);
         bool shaderBg = shaderPalette.Length > 0;
-        double shaderNow = CanvasPhases.NowSeconds;
+        // Animation clock: advances only while the background is live (canvas focused). While a
+        // real window is focused the animation is frozen and a static snapshot of the frozen
+        // frame is drawn instead; resuming continues from the frozen phase, so no chunk has to
+        // be re-baked at focus-in and nothing shader-related runs while another app has focus.
+        double wallNow = CanvasPhases.NowSeconds;
+        bool shaderPaused = PauseShaderAnimation;
+        if (!shaderPaused)
+        {
+            if (!_shaderClockStarted) { _shaderClockStarted = true; _shaderLastTick = wallNow; }
+            else if (!_shaderWasPaused) _shaderAnimSeconds += Math.Max(0.0, wallNow - _shaderLastTick);
+            _shaderLastTick = wallNow;
+        }
+        _shaderWasPaused = shaderPaused;
+        double shaderNow = _shaderAnimSeconds;
         if (shaderBg)
         {
             try
             {
                 _shaderBg ??= new CanvasShaderBackground(_d3dDevice, _d3dContext, _d2d);
-                shaderBg = _shaderBg.EnsureVisible(shaderPalette, camera, shaderNow);
+                shaderBg = shaderPaused
+                    ? EnsureShaderSnapshot(shaderPalette, camera, shaderNow)
+                    : _shaderBg.EnsureVisible(shaderPalette, camera, shaderNow);
             }
             catch (Exception ex)
             {
@@ -626,7 +641,16 @@ internal sealed class Renderer : IDisposable
 
                 if (shaderBg)
                 {
-                    _shaderBg!.Draw(camera, 1f, shaderNow);
+                    if (shaderPaused && _shaderSnapshot != null)
+                    {
+                        ((ID2D1RenderTarget)_d2d).DrawBitmap(_shaderSnapshot,
+                            new Rect(0, 0, _width, _height), 1f, BitmapInterpolationMode.Linear,
+                            new Rect(0, 0, _width, _height));
+                    }
+                    else
+                    {
+                        _shaderBg!.Draw(camera, 1f, shaderNow);
+                    }
                     _d2d.Transform = Matrix3x2.Identity;
                 }
                 else if (_theme.UseWallpaper && wallpaper != null)
@@ -803,6 +827,7 @@ internal sealed class Renderer : IDisposable
         _shaderBg = null;
         _shaderBgBroken = false;
         _shaderBgActive = false;
+        ReleaseShaderSnapshot();
 
         foreach (var g in _dotTileGeos.Values) SafeDispose(g);
         _dotTileGeos.Clear();
@@ -929,6 +954,76 @@ internal sealed class Renderer : IDisposable
     public bool ShaderBackgroundActive => _shaderBgActive;
     public int ShaderChunks => _shaderBg?.ChunkCount ?? 0;
     public long ShaderBakes => _shaderBg?.BakeCount ?? 0;
+
+    /// <summary>True while a real app window is focused (or a fullscreen game is in front): the
+    /// shader animation is frozen and a static snapshot of its last frame is drawn instead.</summary>
+    public bool PauseShaderAnimation { get; set; }
+
+    private ID2D1Bitmap? _shaderSnapshot;
+    private int _shaderSnapshotW, _shaderSnapshotH;
+    private string _shaderSnapshotPalette = "";
+    private Vector2 _shaderSnapshotCenter;
+    private float _shaderSnapshotZoom;
+    private Vector2 _shaderSnapshotOffset;
+    private double _shaderAnimSeconds;
+    private double _shaderLastTick;
+    private bool _shaderClockStarted;
+    private bool _shaderWasPaused;
+
+    /// <summary>Renders the frozen shader frame once into a full-screen bitmap; while paused every
+    /// frame then just blits that bitmap (no chunk draws, no bakes, no phase advance).</summary>
+    private bool EnsureShaderSnapshot(string palette, Camera camera, double animSeconds)
+    {
+        if (_shaderBg == null) return false;
+        if (_shaderSnapshot != null && _shaderSnapshotW == _width && _shaderSnapshotH == _height &&
+            string.Equals(_shaderSnapshotPalette, palette, StringComparison.OrdinalIgnoreCase) &&
+            _shaderSnapshotCenter == camera.Center && _shaderSnapshotZoom == camera.Zoom &&
+            _shaderSnapshotOffset == camera.ViewCenterOffset)
+            return true;
+        try
+        {
+            if (!_shaderBg.EnsureVisible(palette, camera, animSeconds)) return false;
+            if (_shaderSnapshot == null || _shaderSnapshotW != _width || _shaderSnapshotH != _height)
+            {
+                SafeDispose(_shaderSnapshot);
+                var props = new BitmapProperties1(
+                    new PixelFormat(Format.B8G8R8A8_UNorm, DcAlphaMode.Premultiplied), 96f, 96f, BitmapOptions.Target);
+                _shaderSnapshot = _d2d.CreateBitmap(new SizeI(_width, _height), IntPtr.Zero, 0, props);
+                _shaderSnapshotW = _width;
+                _shaderSnapshotH = _height;
+            }
+            _d2d.Target = _shaderSnapshot;
+            _d2d.BeginDraw();
+            _d2d.Clear(Theme.ToColor4(_theme.Background));
+            _d2d.Transform = Matrix3x2.Identity;
+            _shaderBg.Draw(camera, 1f, animSeconds);
+            _d2d.Transform = Matrix3x2.Identity;
+            _d2d.EndDraw();
+            _d2d.Target = _target;
+            _shaderSnapshotPalette = palette;
+            _shaderSnapshotCenter = camera.Center;
+            _shaderSnapshotZoom = camera.Zoom;
+            _shaderSnapshotOffset = camera.ViewCenterOffset;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            try { _d2d.Target = _target; } catch { }
+            Core.Log.Ex("ShaderSnapshot", ex);
+            SafeDispose(_shaderSnapshot);
+            _shaderSnapshot = null;
+            _shaderSnapshotW = _shaderSnapshotH = 0;
+            return false;
+        }
+    }
+
+    private void ReleaseShaderSnapshot()
+    {
+        SafeDispose(_shaderSnapshot);
+        _shaderSnapshot = null;
+        _shaderSnapshotW = _shaderSnapshotH = 0;
+        _shaderSnapshotPalette = "";
+    }
     private ID2D1Bitmap1? _wallpaperCache;
     private ID2D1Bitmap? _wallpaperCacheSource;
     private float _wallpaperCacheBlur = -1f;
@@ -1036,6 +1131,7 @@ internal sealed class Renderer : IDisposable
     {
         _shaderBg?.ReleaseChunks();
         _shaderBgActive = false;
+        ReleaseShaderSnapshot();
         SafeDispose(_wallpaperCache);
         _wallpaperCache = null;
         _wallpaperCacheSource = null;

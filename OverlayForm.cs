@@ -771,6 +771,7 @@ internal sealed partial class OverlayForm : Form
     // freshly opened one by AdoptNewWindows.
     private readonly HashSet<IntPtr> _seenHwnds = new();
     private bool _pauseCapturesForFullscreen;
+    private bool _shaderPausedLogged;
     private readonly HashSet<IntPtr> _fullRateHwnds = new();
     private Rectangle _overlayMonitorBounds = Rectangle.Empty;
     private IntPtr _overlayAnchorHwnd;
@@ -3794,9 +3795,67 @@ internal sealed partial class OverlayForm : Form
     /// </summary>
     private double CurrentFrameIntervalMs(bool batterySaver)
     {
+        // A fullscreen game/exclusive app has the foreground: back off to a 10 Hz loop so the
+        // frame loop itself costs nothing while gaming.
+        if (_pauseCapturesForFullscreen && !IsAnimatingOrInteracting()) return 100.0;
         if (IsAnimatingOrInteracting() || (_fullRateHwnds.Count > 0 && !_pauseCapturesForFullscreen))
             return TargetFrameMs;
         return IdleFrameIntervalMs(batterySaver);
+    }
+
+    /// <summary>True when a foreign app window (or a fullscreen game) has the foreground, i.e.
+    /// the user is working in an app rather than on the canvas: the shader animation is frozen
+    /// to a static snapshot so nothing shader-related runs while the app is focused.</summary>
+    private bool ShaderBackgroundShouldPause()
+    {
+        if (_promotedHwnd != IntPtr.Zero) return true;
+        if (_pauseCapturesForFullscreen) return true;
+        IntPtr fg = NativeMethods.GetForegroundWindow();
+        if (fg == IntPtr.Zero) return false;
+        IntPtr root = NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT);
+        if (root == IntPtr.Zero) root = fg;
+        if (root == Handle) return false;
+        try
+        {
+            if (WindowScanner.ProcessIdOf(root) == Environment.ProcessId) return false;
+            string proc = WindowScanner.ProcessNameForWindow(root);
+            if (proc is "seelen-ui" or "LaptopedUI" or "slu-service") return false;
+            string cls = NativeMethods.WindowClass(root);
+            if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or
+                "Windows.UI.Core.CoreWindow" or "MultitaskingViewFrame" or "Tauri Window")
+                return false;
+            return true;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>Detects a fullscreen app/game in the foreground (also while the always-open canvas
+    /// stays behind it) and pauses ALL window captures for its duration, resuming when it leaves.
+    /// Keeps LaptopedWM from costing GPU/CPU during gaming.</summary>
+    private void UpdateFullscreenCapturePause()
+    {
+        IntPtr fg = NativeMethods.GetForegroundWindow();
+        IntPtr root = fg != IntPtr.Zero ? NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT) : IntPtr.Zero;
+        if (root == IntPtr.Zero) root = fg;
+        bool pause = AppTheme.PauseFullscreenCaptures && root != IntPtr.Zero && root != Handle &&
+                     IsFullscreenAppWindow(root) && !IsFullRateWindow(root);
+        if (pause == _pauseCapturesForFullscreen) return;
+        _pauseCapturesForFullscreen = pause;
+        try
+        {
+            if (pause)
+            {
+                _captures?.PauseAll();
+                Log.Write("fullscreen app foreground: captures paused");
+            }
+            else
+            {
+                _captures?.ResumeAll();
+                _renderDirty = true;
+                Log.Write("fullscreen app left: captures resumed");
+            }
+        }
+        catch (Exception ex) { Log.Ex("FullscreenCapturePause", ex); }
     }
 
     private bool IsAnimatingOrInteracting() =>
@@ -3931,7 +3990,7 @@ internal sealed partial class OverlayForm : Form
         }
 
         _rescanT += dt;
-        if (_rescanT >= 0.35f)
+        if (_rescanT >= (_pauseCapturesForFullscreen ? 2f : 0.35f))
         {
             _rescanT = 0f;
             try { RescanIfChanged(); } catch (Exception ex) { Core.Log.Ex("Rescan", ex); }
@@ -3940,7 +3999,7 @@ internal sealed partial class OverlayForm : Form
 
         try
         {
-
+            UpdateFullscreenCapturePause();
             if (_warmup > 0f) _warmup -= dt;
             _captureT += dt;
             bool batterySaver = IsBatterySaverActive();
@@ -3950,6 +4009,15 @@ internal sealed partial class OverlayForm : Form
                 _renderer.AlignmentGuideX = _alignGuideX;
                 _renderer.AlignmentGuideY = _alignGuideY;
                 _renderer.WallpaperIsLive = _captures?.WallpaperIsLive == true;
+                bool shaderPausedNow = ShaderBackgroundShouldPause();
+                if (shaderPausedNow != _shaderPausedLogged)
+                {
+                    _shaderPausedLogged = shaderPausedNow;
+                    Log.Write(shaderPausedNow
+                        ? "shader: paused (window focused) -> static snapshot"
+                        : "shader: resumed (canvas focused)");
+                }
+                _renderer.PauseShaderAnimation = shaderPausedNow;
             }
             // Fullscreen games/exclusives pause captures completely; battery saver only lowers
             // the live preview rate to 10 fps (it must not freeze previews on the last frame).
@@ -4028,8 +4096,9 @@ internal sealed partial class OverlayForm : Form
             // idle cadence.
             double sinceRenderMs = _lastRenderTicks == 0 ? double.MaxValue :
                 (_clock.ElapsedTicks - _lastRenderTicks) * 1000.0 / Stopwatch.Frequency;
-            double idleRenderMs = IdleRenderIntervalMs(
-                _renderer!.ShaderBackgroundActive, batterySaver || capturesPaused);
+            double idleRenderMs = capturesPaused
+                ? 1000.0
+                : IdleRenderIntervalMs(_renderer!.ShaderBackgroundActive && !_renderer.PauseShaderAnimation, batterySaver);
             bool animatingNow = IsAnimatingOrInteracting();
             bool renderNow = ShouldRenderFrame(captureChanged, _renderDirty,
                 animatingNow, sinceRenderMs, idleRenderMs);

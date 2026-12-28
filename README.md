@@ -66,11 +66,13 @@ release page instead.
 
 | Do this | Result |
 | --- | --- |
-| Three-finger swipe left / right | Cycle through windows and switch |
-| Three-finger swipe up | Open the canvas (overview) |
-| Three-finger swipe down | Home toggle while open |
+| Three-finger drag | Pan the canvas freely (anywhere, also over an app window) |
+| Two-finger scroll | Pan the canvas when the pointer is over the canvas; over an app window the app scrolls itself |
+| Four-finger swipe left / right / up / down | Select the nearest window tile in that direction on the canvas (wraps at the edges) |
+| Alt+Tab / Alt+Shift+Tab | Open the canvas / move to the nearest tile to the right / left |
+| Win+Arrow or Ctrl+Win+Arrow | Select the nearest window tile in that direction on the canvas |
 | Three-finger pinch | Zoom at the pointer |
-| Two-finger scroll | Pan the canvas |
+| Three-finger tap | Centre the selected window |
 | Pinch / Ctrl + wheel | Zoom at the pointer |
 | Click a tile / Enter | Switch to that window |
 | Right-click a tile | Suspend, minimize, close, snap, bookmark |
@@ -87,6 +89,9 @@ interactive tutorial shows dragging, panning and switching.
   a fullscreen game or video.
 - **Full-frame-rate apps** lets you add an app (e.g. `vlc`, `mpv`, `chrome`) to keep it at 60 fps
   and full resolution, never paused when fullscreen.
+- **Canvas shader background** animates the LaptopedUI ink-marble wallpaper on the canvas. The
+  animation pauses to a static snapshot while an app window has focus, resumes when you return to
+  the canvas, and stops completely while a fullscreen game or video is in front.
 
 ## A question for you
 
@@ -111,6 +116,9 @@ Measured on a 1920×1080 laptop with the overlay open and several live windows:
   saver, hover feedback rendered on demand, full-rate apps only render on new frames).
 - Hidden, the overlay releases every capture session, frame pool and transient cache; only the
   tray icon and input hooks stay resident.
+- v1.12.0: a static snapshot replaces the animated canvas shader while an app window is focused,
+  and a fullscreen game pauses all window captures, shader animation and the render cadence
+  (10 Hz loop, no presets/captures running) so the game keeps the GPU.
 - Portable copies outside Program Files never self-update. Installed builds verify the download's
   SHA-256, stage it in an admin-only ACL-protected directory, replace the exe with rollback on
   startup failure, and run the update helper separately from normal app launches.
@@ -142,7 +150,8 @@ Measured on a 1920×1080 laptop with the overlay open and several live windows:
   black-frame probe budget and optional preview downscaling.
 - Trackpad: `Native/AltTabHook.cs`, `Native/TouchpadRawInput.cs`,
   `Native/TouchpadGestures.cs`, `Native/SystemTouchpadSettings.cs` (backup/restore of
-  `ThreeFingerSlideEnabled` / `FourFingerTapEnabled`, with live shell-cache refresh).
+  `ThreeFingerSlideEnabled` / `FourFingerSlideEnabled` / `FourFingerTapEnabled`, with live
+  shell-cache refresh and a watchdog process that restores them even if the app is killed).
 - Persistence: `Core/AtomicFile.cs` writes temp file → atomic replace → `.bak`; every store falls
   back to its `.bak` if the live file is missing. Theme settings live in
   `%APPDATA%\LaptopedWM\theme.json`.
