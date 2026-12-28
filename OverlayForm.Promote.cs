@@ -311,6 +311,13 @@ internal sealed partial class OverlayForm
         if (!sourceActive) { ClearDragDropTarget(); return; }
 
         Point screen = Cursor.Position;
+        // Once a target is raised, keep it while the pointer is anywhere over its window so a
+        // drop on any part of it (not just the small canvas tile) lands there.
+        if (_dragDropTargetHwnd != IntPtr.Zero &&
+            NativeMethods.GetWindowRect(_dragDropTargetHwnd, out NativeMethods.RECT tgtRect) &&
+            screen.X >= tgtRect.Left && screen.X < tgtRect.Right &&
+            screen.Y >= tgtRect.Top && screen.Y < tgtRect.Bottom)
+            return;
         if (NativeMethods.GetWindowRect(_promotedHwnd, out NativeMethods.RECT srcRect) &&
             screen.X >= srcRect.Left && screen.X < srcRect.Right &&
             screen.Y >= srcRect.Top && screen.Y < srcRect.Bottom)
