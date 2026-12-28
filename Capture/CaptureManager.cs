@@ -120,7 +120,7 @@ internal sealed class CaptureManager : IDisposable
         foreach (var it in items)
         {
             wanted.Add(it.Hwnd);
-            _appKeys[it.Hwnd] = it.LayoutKey;
+            _appKeys[it.Hwnd] = SnapshotKey(it);
             if (_caps.TryGetValue(it.Hwnd, out var existing))
             {
                 if (!existing.IsClosed) continue;
@@ -330,19 +330,92 @@ internal sealed class CaptureManager : IDisposable
     private readonly Dictionary<IntPtr, string> _appKeys = new();
     private readonly Dictionary<string, ID2D1Bitmap?> _snapCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTime> _snapSaved = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _printTried = new(StringComparer.Ordinal);
+
+    /// <summary>Stable per-desktop+app snapshot key (no hwnd): survives closing/reopening a window
+    /// and matches WindowScanner.SnapshotKeyForWindow, so other-desktop tiles and bookmark cards
+    /// find the snapshot of the window they refer to.</summary>
+    private static string SnapshotKey(WindowItem item) =>
+        item.DesktopId.HasValue ? $"{item.DesktopId.Value:N}|{item.AppKey}" : item.AppKey;
 
     public ID2D1Bitmap? GetSnapshot(WindowItem item)
     {
-        // Per-desktop+app snapshot key. Do not fall back to the old AppKey-only snapshots here:
-        // with the same app open on two desktops that file is ambiguous and used to show the
-        // wrong window's preview. New snapshots are saved under the desktop-specific key.
-        string snapshotKey = item.LayoutKey;
-        if (_snapCache.TryGetValue(snapshotKey, out var cached)) return cached;
+        string stableKey = SnapshotKey(item);
+        if (_snapCache.TryGetValue(stableKey, out var cached)) return cached;
+
         ID2D1Bitmap? bmp = null;
-        string? path = SnapStore.PathIfExists(snapshotKey);
-        if (path != null) bmp = LoadD2D(path);
-        _snapCache[snapshotKey] = bmp;
+        foreach (string key in SnapshotKeys(item))
+        {
+            string? path = SnapStore.PathIfExists(key);
+            if (path == null) continue;
+            bmp = LoadD2D(path);
+            if (bmp != null) break;
+        }
+        // Cloaked (other desktop), minimized or no-longer-captured windows can't be read from a
+        // live capture: ask the window itself to paint once (PrintWindow) so its tile/bookmark
+        // shows a real frozen preview instead of a grey placeholder.
+        if (bmp == null && item.Hwnd != IntPtr.Zero &&
+            (item.IsOtherDesktop || item.IsMinimized || !_caps.ContainsKey(item.Hwnd)))
+            bmp = TryPrintWindowSnapshot(item, stableKey);
+        _snapCache[stableKey] = bmp;
         return bmp;
+    }
+
+    private IEnumerable<string> SnapshotKeys(WindowItem item)
+    {
+        yield return SnapshotKey(item);
+        if (item.Hwnd != IntPtr.Zero) yield return WindowScanner.SnapshotKeyForWindow(item.Hwnd);
+        yield return item.LayoutKey;
+    }
+
+    private ID2D1Bitmap? TryPrintWindowSnapshot(WindowItem item, string snapshotKey)
+    {
+        if (_printTried.Contains(snapshotKey)) return null;
+        _printTried.Add(snapshotKey);
+        IntPtr hwnd = item.Hwnd;
+        try
+        {
+            if (hwnd == IntPtr.Zero || !Native.NativeMethods.IsWindow(hwnd)) return null;
+            Native.NativeMethods.RECT r;
+            if (!Native.NativeMethods.GetExtendedFrameBounds(hwnd, out r) || r.Width <= 0 || r.Height <= 0)
+                if (!Native.NativeMethods.GetWindowRect(hwnd, out r)) return null;
+            int w = r.Width, h = r.Height;
+            if (w < 16 || h < 16 || w > 4096 || h > 4096) return null;
+            using var bmp = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            bool ok;
+            using (var g = System.Drawing.Graphics.FromImage(bmp))
+            {
+                IntPtr hdc = g.GetHdc();
+                try { ok = Native.NativeMethods.PrintWindow(hwnd, hdc, 2 /* PW_RENDERFULLCONTENT */); }
+                finally { g.ReleaseHdc(hdc); }
+            }
+            if (!ok || IsNearlyBlack(bmp)) return null;
+            SnapStore.Save(snapshotKey, bmp);
+            _snapSaved[snapshotKey] = DateTime.UtcNow;
+            string? path = SnapStore.PathIfExists(snapshotKey);
+            return path != null ? LoadD2D(path) : null;
+        }
+        catch (Exception ex) { Core.Log.Ex("PrintWindowSnapshot", ex); return null; }
+    }
+
+    private static unsafe bool IsNearlyBlack(System.Drawing.Bitmap bmp)
+    {
+        var rect = new System.Drawing.Rectangle(0, 0, bmp.Width, bmp.Height);
+        var data = bmp.LockBits(rect, System.Drawing.Imaging.ImageLockMode.ReadOnly,
+            System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        try
+        {
+            byte* p0 = (byte*)data.Scan0;
+            int stepX = Math.Max(1, bmp.Width / 16), stepY = Math.Max(1, bmp.Height / 16);
+            for (int y = 0; y < bmp.Height; y += stepY)
+                for (int x = 0; x < bmp.Width; x += stepX)
+                {
+                    byte* px = p0 + (long)y * data.Stride + x * 4;
+                    if (px[0] > 8 || px[1] > 8 || px[2] > 8) return false;
+                }
+        }
+        finally { bmp.UnlockBits(data); }
+        return true;
     }
 
     /// <summary>Win10 snapshot-on-focus: briefly capture the just-focused window (it's visible, so
@@ -388,7 +461,7 @@ internal sealed class CaptureManager : IDisposable
 
         if (cap.HasContent)
         {
-            SaveSnapshotOne(hwnd, cap, now: DateTime.UtcNow, respectThrottle: false);
+            SaveSnapshotOne(hwnd, cap, DateTime.UtcNow, 0.0);
             if (created)
             {
                 try { cap.Dispose(); } catch { }
@@ -409,19 +482,26 @@ internal sealed class CaptureManager : IDisposable
         return false;
     }
 
-    public void SaveSnapshots()
+    public void SaveSnapshots(double minAgeSeconds = 1.5)
     {
         var now = DateTime.UtcNow;
         foreach (var (hwnd, cap) in _caps)
-            SaveSnapshotOne(hwnd, cap, now, respectThrottle: true);
+            SaveSnapshotOne(hwnd, cap, now, minAgeSeconds);
     }
 
-    private bool SaveSnapshotOne(IntPtr hwnd, WindowCapture cap, DateTime now, bool respectThrottle)
+    /// <summary>Saves one window's snapshot right now (e.g. just before it is minimized).</summary>
+    public void SaveSnapshotFor(IntPtr hwnd)
+    {
+        if (_caps.TryGetValue(hwnd, out var cap))
+            SaveSnapshotOne(hwnd, cap, DateTime.UtcNow, 0.0);
+    }
+
+    private bool SaveSnapshotOne(IntPtr hwnd, WindowCapture cap, DateTime now, double minAgeSeconds)
     {
         if (!cap.HasContent || cap.IsClosed) return false;
         if (!_appKeys.TryGetValue(hwnd, out var snapshotKey)) return false;
-        if (respectThrottle && _snapSaved.TryGetValue(snapshotKey, out var when) &&
-            (now - when).TotalSeconds < 1.5)
+        if (minAgeSeconds > 0 && _snapSaved.TryGetValue(snapshotKey, out var when) &&
+            (now - when).TotalSeconds < minAgeSeconds)
             return false;
 
         using var bmp = cap.ReadGoodBitmap();
@@ -476,6 +556,7 @@ internal sealed class CaptureManager : IDisposable
     {
         foreach (var bmp in _snapCache.Values) bmp?.Dispose();
         _snapCache.Clear();
+        _printTried.Clear();
     }
 
     // The wallpaper capture runs a free-threaded frame pool on the Wallpaper Engine window. On

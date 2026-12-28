@@ -2784,6 +2784,39 @@ internal sealed partial class OverlayForm : Form
         _hook.MoveRightKey = AppTheme.MoveRightKey;
     }
 
+    private float _lastSafeTop = -1f, _lastSafeBottom = -1f;
+
+    /// <summary>Height of the LaptopedUI top bar (seelen-ui "Fancy Toolbar" window) on this
+    /// monitor, or 0 when there is none. Read from the window rect rather than the system work
+    /// area because the bar's AppBar reservation is not always reflected there.</summary>
+    private static float ShellTopBarInset(Rectangle monitor)
+    {
+        float inset = 0f;
+        try
+        {
+            NativeMethods.EnumWindows((h, _) =>
+            {
+                if (!NativeMethods.IsWindowVisible(h)) return true;
+                if (NativeMethods.WindowClass(h) != "Tauri Window") return true;
+                if (WindowScanner.ProcessNameForWindow(h) != "seelen-ui") return true;
+                var sb = new System.Text.StringBuilder(64);
+                NativeMethods.GetWindowText(h, sb, sb.Capacity);
+                if (sb.ToString() != "Fancy Toolbar") return true;
+                if (NativeMethods.IsIconic(h)) return true;
+                if (!NativeMethods.GetWindowRect(h, out NativeMethods.RECT r)) return true;
+                var bar = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+                // Only a wide strip docked to the top edge of this monitor.
+                if (bar.Width < monitor.Width / 2 || bar.Height <= 0 || bar.Height > monitor.Height / 4) return true;
+                if (bar.Top > monitor.Top + 12 || bar.Bottom <= monitor.Top + 4) return true;
+                if (bar.Right <= monitor.Left || bar.Left >= monitor.Right) return true;
+                inset = MathF.Max(inset, bar.Bottom - monitor.Top);
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch { }
+        return inset;
+    }
+
     private void ApplySafeArea()
     {
         if (_renderer == null) return;
@@ -2799,6 +2832,7 @@ internal sealed partial class OverlayForm : Form
         }
         catch { }
         var (top, bottom) = MonitorGeometry.SafeAreaInsets(monitor, workArea);
+        float workTop = top, workBottom = bottom;
         // A shell that does not register an AppBar (e.g. LaptopedUI) reports its dock rect over the
         // control pipe; fold bottom/top docks into the safe area for this monitor.
         if (deviceName.Length > 0 && _dockRects.TryGetValue(deviceName, out Rectangle dock) &&
@@ -2807,6 +2841,17 @@ internal sealed partial class OverlayForm : Form
         {
             top = MathF.Max(top, MathF.Max(0, dock.Top - monitor.Top));
             bottom = MathF.Max(bottom, MathF.Max(0, monitor.Bottom - dock.Bottom));
+        }
+        // LaptopedUI's top bar is registered as an AppBar, but Explorer does not reliably keep
+        // its work-area reservation (the reservation drops out after the bar hides for a
+        // fullscreen app), so derive the strip from the toolbar window itself too.
+        float barTop = HostShell.IsLaptopedUiRunning() ? ShellTopBarInset(monitor) : 0f;
+        if (barTop > top) top = barTop;
+        if (top != _lastSafeTop || bottom != _lastSafeBottom)
+        {
+            _lastSafeTop = top;
+            _lastSafeBottom = bottom;
+            Core.Log.Write($"safe-area: top={top:0} bottom={bottom:0} (work={workTop:0}/{workBottom:0} bar={barTop:0})");
         }
         _safeTopPx = top;
         _safeBottomPx = bottom;
@@ -3996,6 +4041,9 @@ internal sealed partial class OverlayForm : Form
         if (_rescanT >= (_pauseCapturesForFullscreen ? 2f : 0.35f))
         {
             _rescanT = 0f;
+            // Shell bars/docks and work-area insets can change while the canvas stays open (a
+            // fullscreen app hides the top bar and its reservation, then it returns).
+            if (_open) { try { ApplySafeArea(); } catch (Exception ex) { Core.Log.Ex("SafeArea", ex); } }
             try { RescanIfChanged(); } catch (Exception ex) { Core.Log.Ex("Rescan", ex); }
         }
         try { PollStandIns(); } catch (Exception ex) { Core.Log.Ex("StandIns", ex); }

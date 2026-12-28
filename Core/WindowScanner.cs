@@ -71,6 +71,13 @@ internal static class WindowScanner
 
             if (ProcessBlocklist.Contains(ProcessNameOf(hWnd))) return true;
 
+            // Only current-desktop windows take part in the canvas layout/collision. Windows on
+            // other virtual desktops are listed separately (ScanOtherDesktops) as shelf previews;
+            // letting one slip in here used to push new windows far apart.
+            Guid? winDesktop = VirtualDesktop.GetWindowDesktopId(hWnd);
+            if (currentDesktop.HasValue && winDesktop.HasValue && winDesktop.Value != currentDesktop.Value)
+                return true;
+
             bool minimized = IsIconic(hWnd);
             if (minimized && !includeMinimized) return true;
 
@@ -117,7 +124,7 @@ internal static class WindowScanner
                 WorldPos = new Vector2(x, y),
                 WorldSize = size,
                 IsMinimized = minimized,
-                DesktopId = VirtualDesktop.GetWindowDesktopId(hWnd) ?? currentDesktop,
+                DesktopId = winDesktop ?? currentDesktop,
             });
             return true;
         }, IntPtr.Zero);

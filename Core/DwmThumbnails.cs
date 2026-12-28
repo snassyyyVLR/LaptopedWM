@@ -56,6 +56,7 @@ internal sealed class DwmThumbnailHost : IDisposable
         public bool Visible = true;
         public bool ClientAreaOnly;
         public bool Failed;
+        public long FailedAt;
     }
 
     private readonly IntPtr _destHwnd;
@@ -83,16 +84,26 @@ internal sealed class DwmThumbnailHost : IDisposable
                 int hr = DwmThumbnails.DwmRegisterThumbnail(_destHwnd, t.SourceHwnd, out IntPtr thumb);
                 if (hr != 0)
                 {
-                    // Source cannot be thumbnailed (e.g. protected/cloaked); keep the fail marker so
-                    // we do not retry it every frame. Cleared when the canvas hides.
+                    // Source cannot be thumbnailed right now (e.g. transiently cloaked); remember
+                    // the failure but retry after a short delay so a tile never stays blank for
+                    // the rest of the session (e.g. a the canvas is never hidden in desktop mode).
                     Log.Write($"dwm-thumb: register failed src=0x{t.SourceHwnd.ToInt64():X} hr=0x{hr:X8}");
-                    _entries[t.SourceHwnd] = new Entry { Failed = true };
+                    _entries[t.SourceHwnd] = new Entry { Failed = true, FailedAt = Environment.TickCount64 };
                     continue;
                 }
                 e = new Entry { Thumb = thumb };
                 _entries[t.SourceHwnd] = e;
             }
-            if (e.Failed) continue;
+            if (e.Failed)
+            {
+                if (Environment.TickCount64 - e.FailedAt < 2000) continue;
+                int hr = DwmThumbnails.DwmRegisterThumbnail(_destHwnd, t.SourceHwnd, out IntPtr thumb);
+                if (hr != 0) { e.FailedAt = Environment.TickCount64; continue; }
+                e.Failed = false;
+                e.Thumb = thumb;
+                e.Dest = Rectangle.Empty; // force the property update below
+                Log.Write($"dwm-thumb: register recovered src=0x{t.SourceHwnd.ToInt64():X}");
+            }
 
             if (e.Dest == t.Dest && e.Opacity == t.Opacity && e.Visible == t.Visible && e.ClientAreaOnly == t.ClientAreaOnly)
                 continue;

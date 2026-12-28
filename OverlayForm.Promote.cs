@@ -155,6 +155,7 @@ internal sealed partial class OverlayForm
             }
             // The canvas/selection/zoom moved or the user started interacting with the canvas:
             // restore the real window BEFORE anything else moves, so it never follows the cursor.
+            Log.Write($"demote-reason: hwnd=0x{_promotedHwnd:X} cur={current?.Hwnd == _promotedHwnd} drilled={Drilled} opening={_opening} settle={_camera.IsSettling} mouse={_mouseDown} tdr={_tileDrag} trs={_tileResize} draw={_draw.Active} pin={_editingPin != null} settings={_settings != null} promotable={(current != null && IsPromotable(current, allowPromotedMaximized: true))} centerDist={(current != null ? (TileScreenCenter(current) - _promotedTileCenter).Length() : -1f):0.0}");
             DemotePromotedWindow(restore: true);
             return;
         }
@@ -313,7 +314,14 @@ internal sealed partial class OverlayForm
         if (_promotedHwnd != IntPtr.Zero && _promotedHwnd != it.Hwnd)
             DemotePromotedWindow(restore: true);
         _selected = fgIdx;
-        if (!IsPromotable(it)) { _renderDirty = true; return; }
+        if (!IsPromotable(it))
+        {
+            // A fullscreen app/game cannot be moved onto its tile; keep it above the canvas while
+            // it owns the foreground instead of leaving the canvas on top of it.
+            EnsureForegroundWindowAboveCanvas(it.Hwnd);
+            _renderDirty = true;
+            return;
+        }
         // Bring the tile the app switched to into the middle of the canvas and show the real
         // window over it (centred, zoomed to the window's native size like focus-in-place).
         float followZoom = _camera.Zoom;
@@ -522,12 +530,12 @@ internal sealed partial class OverlayForm
         if (WindowScanner.ProcessIdOf(it.Hwnd) == Environment.ProcessId) return false;
         try
         {
-            // A promoted window that the user maximized stays promoted (maximizing a monitor-
-            // covering window otherwise looks like "fullscreen" and used to demote it). Borderless
-            // fullscreen windows are still rejected, and a maximized window still covers the
-            // overlay so the WM stays open behind it.
-            bool promotedMaximized = allowPromotedMaximized && it.Hwnd == _promotedHwnd && NativeMethods.IsZoomed(it.Hwnd);
-            if (IsFullscreenWindow(it.Hwnd) && !promotedMaximized) return false;
+            // A window that is already promoted stays promoted even when it covers the whole
+            // monitor (maximized, or simply sized like the screen): promoting it moves it to the
+            // tile centre, which can make it monitor-covering and used to demote it again right
+            // away (follow-foreground <-> demote loop on large windows).
+            bool promotedFull = allowPromotedMaximized && it.Hwnd == _promotedHwnd;
+            if (IsFullscreenWindow(it.Hwnd) && !promotedFull) return false;
         }
         catch { }
         int cloaked = 0;
