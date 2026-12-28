@@ -584,7 +584,7 @@ internal sealed class Renderer : IDisposable
         // back to the regular solid/desktop wallpaper background.
         string shaderPalette = _shaderBgBroken ? "" : CanvasShaders.Resolve(_theme);
         bool shaderBg = shaderPalette.Length > 0;
-        double shaderNow = CanvasDrift.NowSeconds;
+        double shaderNow = CanvasPhases.NowSeconds;
         if (shaderBg)
         {
             try
@@ -925,7 +925,7 @@ internal sealed class Renderer : IDisposable
     private bool _shaderBgActive;
 
     /// <summary>True when the last rendered frame used the baked canvas-shader background (whose
-    /// slow drift needs periodic frames even while nothing else changes).</summary>
+    /// animated phase crossfade needs periodic frames even while nothing else changes).</summary>
     public bool ShaderBackgroundActive => _shaderBgActive;
     public int ShaderChunks => _shaderBg?.ChunkCount ?? 0;
     public long ShaderBakes => _shaderBg?.BakeCount ?? 0;

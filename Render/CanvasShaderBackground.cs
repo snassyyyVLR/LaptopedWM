@@ -168,26 +168,22 @@ internal sealed class CanvasShaderBackground : IDisposable
 
     private static int ClampCell(float cell) => (int)Math.Clamp(cell, -4096f, 4096f);
 
-    /// <summary>World-space rect the chunks must cover: the viewport plus the largest drift
-    /// excursion (screen-space shift of ±2.912% W / ±1.792% H at scale 1; the 1.05 scale only
-    /// shrinks the sampled world rect). Drift is a screen-space transform, so the margin is added
-    /// in screen pixels before mapping to world.</summary>
+    /// <summary>World-space rect the chunks must cover: the viewport (plus a 2 px guard for the
+    /// bilinear edge texels). Chunks bake their own 2-texel apron around this rect.</summary>
     private static void GetCoveredWorldRect(Camera camera, out float minX, out float maxX, out float minY, out float maxY)
     {
-        float marginX = camera.Viewport.X * CanvasDrift.OffsetXFrac + 2f;
-        float marginY = camera.Viewport.Y * CanvasDrift.OffsetYFrac + 2f;
-        Vector2 a = camera.ScreenToWorld(new Vector2(-marginX, -marginY));
-        Vector2 b = camera.ScreenToWorld(new Vector2(camera.Viewport.X + marginX, camera.Viewport.Y + marginY));
+        const float margin = 2f;
+        Vector2 a = camera.ScreenToWorld(new Vector2(-margin, -margin));
+        Vector2 b = camera.ScreenToWorld(new Vector2(camera.Viewport.X + margin, camera.Viewport.Y + margin));
         minX = MathF.Min(a.X, b.X); maxX = MathF.Max(a.X, b.X);
         minY = MathF.Min(a.Y, b.Y); maxY = MathF.Max(a.Y, b.Y);
     }
 
-    /// <summary>Draws the cached chunks for the current view in world space, with the slow
-    /// screen-space drift applied (translate + tiny scale about the viewport centre, matching
-    /// LaptopedUI's wallpaper animation). The current shader phase is drawn opaque and the next
-    /// phase again at alpha = blend fraction, which crossfades linearly between the two baked
-    /// frames. Call between the frame's BeginDraw/EndDraw with the canvas transform not yet
-    /// applied.</summary>
+    /// <summary>Draws the cached chunks for the current view in world space. The current shader
+    /// phase is drawn opaque and the next phase again at alpha = blend fraction, which crossfades
+    /// linearly between the two baked frames (matching LaptopedUI's phase animation; there is no
+    /// drift transform). Call between the frame's BeginDraw/EndDraw with the canvas transform not
+    /// yet applied.</summary>
     public void Draw(Camera camera, float opacity, double seconds)
     {
         if (_chunks.Count == 0) return;
@@ -197,15 +193,9 @@ internal sealed class CanvasShaderBackground : IDisposable
         int next = CanvasPhases.Next(phase);
         float zoom = MathF.Max(0.02f, camera.Zoom);
         int lod = Math.Clamp((int)MathF.Round(-MathF.Log2(zoom)), MinLod, MaxLod);
-        CanvasDrift.Sample(seconds, out float offsetX, out float offsetY, out float scale);
-        Vector2 center = camera.Viewport * 0.5f;
-        Vector2 driftOffset = new(offsetX * camera.Viewport.X, offsetY * camera.Viewport.Y);
-        Matrix3x2 drift = Matrix3x2.CreateTranslation(-center) *
-                          Matrix3x2.CreateScale(scale) *
-                          Matrix3x2.CreateTranslation(center + driftOffset);
 
         Matrix3x2 saved = _d2d.Transform;
-        _d2d.Transform = camera.WorldMatrix * drift;
+        _d2d.Transform = camera.WorldMatrix;
         var rt = (ID2D1RenderTarget)_d2d;
 
         // Pass 1: the current phase, opaque. Chunks overlap by their padded apron so the

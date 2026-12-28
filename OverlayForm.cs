@@ -3744,11 +3744,11 @@ internal sealed partial class OverlayForm : Form
 
     internal static double IdleFrameIntervalMs(bool batterySaver) => batterySaver ? 100.0 : 33.0;
 
-    /// <summary>Idle redraw cadence: 250 ms normally, but ~15 fps while the shader background's
-    /// slow drift is on screen. Battery saver and fullscreen games drop back to the 250 ms
-    /// fallback (the drift advances with the absolute clock, so it resumes in phase).</summary>
+    /// <summary>Idle redraw cadence: 250 ms normally, but ~10 fps while the animated shader
+    /// background is on screen (its phase crossfade advances with the absolute clock). Battery
+    /// saver and fullscreen games drop back to the 250 ms fallback (the phase resumes in step).</summary>
     internal static double IdleRenderIntervalMs(bool shaderDriftActive, bool batterySaverOrFullscreen) =>
-        shaderDriftActive && !batterySaverOrFullscreen ? 66.0 : 250.0;
+        shaderDriftActive && !batterySaverOrFullscreen ? 100.0 : 250.0;
 
     private void OnIdle(object? sender, EventArgs e)
     {
@@ -4011,7 +4011,8 @@ internal sealed partial class OverlayForm : Form
             // Render on demand: live preview changes and input/animations request frames, with
             // a 250 ms fallback so clocks/media/minor state still refresh. A static overlay
             // otherwise stops presenting entirely instead of redrawing 30 times a second.
-            // The shader background's slow drift keeps presenting at its own idle cadence.
+            // The animated shader background's phase crossfade keeps presenting at its own
+            // idle cadence.
             double sinceRenderMs = _lastRenderTicks == 0 ? double.MaxValue :
                 (_clock.ElapsedTicks - _lastRenderTicks) * 1000.0 / Stopwatch.Frequency;
             double idleRenderMs = IdleRenderIntervalMs(
