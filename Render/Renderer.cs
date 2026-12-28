@@ -411,6 +411,12 @@ internal sealed class Renderer : IDisposable
             if (bookmarkBar.Width > 0 &&
                 new System.Drawing.RectangleF(dest.X, dest.Y, dest.Width, dest.Height).IntersectsWith(bookmarkBar))
                 continue;
+            // DWM thumbnails are composited above our surface and can ignore the window region,
+            // so a preview overlapping the shell's top bar / dock safe strips used to paint over
+            // the toolbar. Those tiles fall back to the in-surface preview path instead.
+            if ((_safeTop > 0.5f && dest.Top < _safeTop) ||
+                (_safeBottom > 0.5f && dest.Bottom > _height - _safeBottom))
+                continue;
             // Do NOT clip the destination rect to the screen: DWM scales the whole source window
             // into whatever rect it is given, so shrinking it to the visible part squeezed a tile
             // that sat past the screen edge instead of letting it run off cleanly. The full rect is

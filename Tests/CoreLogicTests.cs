@@ -438,8 +438,11 @@ public class CoreLogicTests
         var scoped = Item(2, "brave|Chrome_WidgetWin_1", 0, 0);
         scoped.DesktopId = desktop;
 
-        Assert.Equal("brave|Chrome_WidgetWin_1", legacy.LayoutKey);
-        Assert.Equal($"{desktop:N}|brave|Chrome_WidgetWin_1", scoped.LayoutKey);
+        Assert.Equal("brave|Chrome_WidgetWin_1|1", legacy.LayoutKey);
+        Assert.Equal($"{desktop:N}|brave|Chrome_WidgetWin_1|2", scoped.LayoutKey);
+        var other = Item(3, "brave|Chrome_WidgetWin_1", 0, 0);
+        other.DesktopId = desktop;
+        Assert.NotEqual(scoped.LayoutKey, other.LayoutKey);
     }
 
     [Fact]

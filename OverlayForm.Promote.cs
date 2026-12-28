@@ -238,8 +238,10 @@ internal sealed partial class OverlayForm
         _selected = fgIdx;
         if (!IsPromotable(it)) { _renderDirty = true; return; }
         // Bring the tile the app switched to into the middle of the canvas and show the real
-        // window over it (centred, native size).
-        _camera.SnapTo(it.WorldCenter, _camera.Zoom);
+        // window over it (centred, zoomed to the window's native size like focus-in-place).
+        float followZoom = _camera.Zoom;
+        if (TryFramePerfect(it, out _, out float z) && float.IsFinite(z) && z > 0.05f) followZoom = z;
+        _camera.SnapTo(it.WorldCenter, followZoom);
         _promoteZoomBaseline = _camera.Zoom;
         PromoteWindow(it, TileScreenCenter(it));
         UpdatePromotedKeyRouting();
