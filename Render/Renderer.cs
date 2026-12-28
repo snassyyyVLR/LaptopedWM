@@ -1537,7 +1537,7 @@ internal sealed class Renderer : IDisposable
         _liveSpringKeys.Clear();
         for (int i = 0; i < items.Count; i++)
         {
-            string key = items[i].AppKey;
+            string key = items[i].AppKey + "#" + items[i].Hwnd.ToInt64();
             _liveSpringKeys.Add(key);
             float target = (i == hoverIndex && commitFade <= 0f) ? 1f : 0f;
             _hoverSprings.TryGetValue(key, out Vector2 s);

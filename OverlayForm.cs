@@ -804,6 +804,17 @@ internal sealed partial class OverlayForm : Form
         return i < 0 ? int.MaxValue : i;
     }
 
+    /// <summary>Each window gets its own tile: multi-instance apps are no longer collapsed into one stack.</summary>
+    private static List<WindowItem> UngroupWindows(List<WindowItem> items)
+    {
+        foreach (WindowItem it in items)
+        {
+            it.StackCount = 1;
+            it.StackHwnds = new List<IntPtr> { it.Hwnd };
+        }
+        return items;
+    }
+
     private void BuildItems()
     {
         var raw = WindowScanner.Scan(Handle, sizeCache: SavedSizes);
@@ -827,11 +838,15 @@ internal sealed partial class OverlayForm : Form
             _drillApp = null;
         }
 
-        _items = Grouper.Stack(raw, Mru, _promoted);
+        _items = UngroupWindows(raw);
         // Migrate positions saved by older versions (keyed by bare AppKey) into per-desktop keys.
         foreach (var it in _items)
-            if (!SavedPositions.ContainsKey(it.LayoutKey) && SavedPositions.TryGetValue(it.AppKey, out Vector2 legacy))
-                SavedPositions[it.LayoutKey] = legacy;
+            if (!SavedPositions.ContainsKey(it.LayoutKey))
+            {
+                string legacyDesk = it.DesktopId.HasValue ? $"{it.DesktopId.Value:N}|{it.AppKey}" : "";
+                if (legacyDesk.Length > 0 && SavedPositions.TryGetValue(legacyDesk, out Vector2 ld)) SavedPositions[it.LayoutKey] = ld;
+                else if (SavedPositions.TryGetValue(it.AppKey, out Vector2 legacy)) SavedPositions[it.LayoutKey] = legacy;
+            }
         LayoutManager.Arrange(_items, SavedPositions, PinBoxes(null));
 
         var scanRank = new Dictionary<IntPtr, int>(raw.Count);
@@ -871,7 +886,7 @@ internal sealed partial class OverlayForm : Form
             .OrderBy(g => g.Min(it => it.DesktopIndex < 0 ? int.MaxValue : it.DesktopIndex))
             .Select(g =>
             {
-                var stacked = Grouper.Stack(g.ToList(), Mru, _promoted);
+                var stacked = UngroupWindows(g.ToList());
                 foreach (var it in stacked) DesktopShelf.SizeTile(it);
                 return stacked;
             })

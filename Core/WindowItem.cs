@@ -25,7 +25,7 @@ internal sealed class WindowItem
 
     /// <summary>Persisted-layout key: per desktop, so identical apps on different virtual desktops
     /// keep independent positions (legacy entries used the bare AppKey).</summary>
-    public string LayoutKey => DesktopId.HasValue ? $"{DesktopId.Value:N}|{AppKey}" : AppKey;
+    public string LayoutKey => DesktopId.HasValue ? $"{DesktopId.Value:N}|{AppKey}|{Hwnd.ToInt64():X}" : $"{AppKey}|{Hwnd.ToInt64():X}";
 
     public int StackCount { get; set; } = 1;
 
