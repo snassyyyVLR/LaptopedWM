@@ -5,14 +5,14 @@
 //
 // Gesture map (all handlers no-op unless the overlay is open and not committing):
 //   Touchpad (Windows 11 24H2+, Precision Touchpad, when AppTheme.TrackpadEnabled):
-//     3-finger swipe L/R        -> app switcher cycle / commit (Native/TouchpadRawInput + OverlayForm.cs)
-//     3-finger pinch            -> zoom at pointer     (TrackpadZoomSpeed)
-//     3-finger tap              -> centre the selected window
-//     4-finger swipe L/R/U/D    -> focus nearest window in that direction (MoveSelection)
-//     4-finger pinch in (<0.85) -> ToggleOverview      (zoom-to-fit toggle)
-//     4-finger pinch out (>1.15)-> ToggleHome          (driftwm-style home toggle)
-//     4-finger tap              -> ToggleOverview
-//     2-finger scroll           -> arrives as WM_MOUSEWHEEL, pans the canvas (see below)
+//     2-finger scroll on the canvas -> pan canvas (over an app window the app scrolls itself)
+//     3-finger drag                 -> free canvas pan anywhere (RawTouchpad + OverlayForm.cs)
+//     3-finger pinch                -> zoom at pointer    (TrackpadZoomSpeed)
+//     3-finger tap                  -> centre the selected window
+//     4-finger swipe L/R/U/D        -> snap to the nearest window in the pan direction and focus it
+//     4-finger pinch in (<0.85)     -> ToggleOverview    (zoom-to-fit toggle)
+//     4-finger pinch out (>1.15)    -> ToggleHome        (driftwm-style home toggle)
+//     4-finger tap                  -> ToggleOverview
 //   Mouse wheel / 2-finger touchpad scroll (WM_MOUSEWHEEL):
 //     plain                     -> pan canvas vertically (or zoom at cursor if WheelZooms)
 //     Ctrl + wheel              -> zoom at cursor
@@ -459,16 +459,21 @@ internal sealed partial class OverlayForm
         return center;
     }
 
-    private void OnTouchpadSwipe(NavKey dir)
+    private void OnTouchpadSwipe(NavKey dir, Vector2 pan)
     {
         if (!_open || _committing) return;
         try
         {
             if (!AppTheme.TrackpadEnabled) return;
             if (!AppTheme.GestureFourFingerSwipes) return;
-            TouchpadDebug.Write($"swipe {dir}");
-            if (dir is NavKey.Left or NavKey.Right or NavKey.Up or NavKey.Down)
-                MoveSelection(dir);
+            // The raw contact tracker is the four-finger source whenever it is available (it
+            // handles staggered finger placement and fires once per gesture); this OS gesture
+            // completion event is only a fallback when raw input is unavailable.
+            if (_touchpadRaw != null && _touchpadRaw.IsAvailable) return;
+            TouchpadDebug.Write($"swipe {dir} pan=({pan.X:0.#},{pan.Y:0.#})");
+            // Fingers moving left pan the canvas left -> windows to the right come into view.
+            Vector2 direction = pan.LengthSquared() > 1e-4f ? -pan : -DirectionVector(dir);
+            SwitchWindowInDirection(direction);
         }
         catch (Exception ex) { Log.Ex("OnTouchpadSwipe", ex); }
     }

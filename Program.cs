@@ -17,6 +17,22 @@ internal static class Program
             return;
         }
 
+        // Touchpad-takeover watchdog: spawned when LaptopedWM changes Windows' touchpad gesture
+        // values. Waits for that process to exit (normally or not) and puts the backed-up values
+        // back if the process died without restoring them itself.
+        if (args.Length >= 2 && args[0] == "--touchpad-watchdog" && int.TryParse(args[1], out int watchPid))
+        {
+            try
+            {
+                using var parent = System.Diagnostics.Process.GetProcessById(watchPid);
+                parent.WaitForExit();
+            }
+            catch (ArgumentException) { } // parent already gone
+            catch { }
+            Native.SystemTouchpadSettings.RestoreIfOwnedBy(watchPid);
+            return;
+        }
+
         // Update helper mode: this process was launched from the downloaded exe as
         // `--apply-update "<targetExePath>" <oldPid> <sha256>`. Handle it before the
         // single-instance mutex (the old instance may still be exiting) and before normal UI

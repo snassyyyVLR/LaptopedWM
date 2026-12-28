@@ -51,6 +51,9 @@ internal sealed class AltTabHook : IDisposable
 
     // Guards against re-entering HookCallback if an event handler pumps messages.
     private bool _inCallback;
+    // After a Win+<key> chord was swallowed, its Win key-up must be swallowed too: the shell
+    // would otherwise see Win pressed-and-released alone and open Start / its apps menu.
+    private bool _swallowWinRelease;
 
     // Bounded FIFO of event invocations; the hook callback only enqueues (TryAdd, never blocks).
     // Full-queue events are dropped rather than stalling input.
@@ -75,7 +78,7 @@ internal sealed class AltTabHook : IDisposable
     public bool NavKeysPassThrough { get => _navKeysPassThrough; set => _navKeysPassThrough = value; }
 
     /// <summary>
-    /// When true, touchpad-style injected shortcuts (Win+Tab, Win+D, Win+Ctrl+Arrow) raise the
+    /// When true, touchpad-style injected shortcuts (Win+Tab, Win+D, Win+Arrow/Win+Ctrl+Arrow) raise the
     /// Overview/HomeToggle/FocusNearest events instead of driving the native shell UI.
     /// </summary>
     private volatile bool _trackpadShortcutsEnabled = true;
@@ -115,7 +118,8 @@ internal sealed class AltTabHook : IDisposable
     /// <summary>Win+D while the overlay is open — Show Desktop (touchpad 3-finger swipe down).</summary>
     public event Action? HomeTogglePressed;
 
-    /// <summary>Win+Ctrl+Arrow while the overlay is open — desktop switch (4-finger swipe).</summary>
+    /// <summary>Win+Arrow / Win+Ctrl+Arrow while the overlay is open — switch to the nearest
+    /// window in that direction (also the touchpad 4-finger swipe direction).</summary>
     public event Action<NavKey>? FocusNearestPressed;
 
     public event Action<NavKey, bool>? NavPressed;
@@ -206,6 +210,12 @@ internal sealed class AltTabHook : IDisposable
             {
                 _downKeys.Remove(vk);
 
+                if ((vk == VK_LWIN || vk == VK_RWIN) && _swallowWinRelease)
+                {
+                    _swallowWinRelease = false;
+                    return 1;
+                }
+
                 // Screenshot keyup while the overlay is open (Physical or injected).
                 if (vk == VK_SNAPSHOT && OverlayOpen)
                 {
@@ -218,6 +228,7 @@ internal sealed class AltTabHook : IDisposable
 
             // KBDLLHOOKSTRUCT carries no auto-repeat flag, so derive it from our own key state.
             bool isRepeat = !_downKeys.Add(vk);
+            if (vk == VK_LWIN || vk == VK_RWIN) _swallowWinRelease = false;
 
             if (Capturing)
             {
@@ -266,6 +277,7 @@ internal sealed class AltTabHook : IDisposable
                 //    through to the native Task View.
                 if (vk == VK_TAB && win && !alt && (OverlayOpen || injected))
                 {
+                    _swallowWinRelease = true;
                     if (!isRepeat)
                     {
                         bool overlay = OverlayOpen;
@@ -288,6 +300,7 @@ internal sealed class AltTabHook : IDisposable
                     //    the overlay is open; when closed it passes through untouched.
                     if (vk == VK_D && win && !ctrl && !alt && !shift)
                     {
+                        _swallowWinRelease = true;
                         if (!isRepeat)
                         {
                             bool overlay = OverlayOpen;
@@ -304,9 +317,11 @@ internal sealed class AltTabHook : IDisposable
                         return 1;
                     }
 
-                    // 4. Win+Ctrl+Arrow (virtual desktop switch; touchpad 4-finger swipe). Only
-                    //    intercepted while the overlay is open; repeats are swallowed, not re-fired.
-                    if (win && ctrl && !alt && !shift)
+                    // 4. Win+Arrow and Win+Ctrl+Arrow: switch to the nearest window in that
+                    //    direction (keyboard form of the 4-finger swipe). Intercepted while the
+                    //    overlay is open; repeats are swallowed, not re-fired. When closed,
+                    //    Win+Arrow stays Windows' window snapping and Win+Ctrl+Arrow desktop switch.
+                    if (win && !alt && !shift)
                     {
                         NavKey dir =
                             vk == VK_LEFT ? NavKey.Left :
@@ -316,6 +331,7 @@ internal sealed class AltTabHook : IDisposable
                             NavKey.None;
                         if (dir != NavKey.None)
                         {
+                            _swallowWinRelease = true;
                             if (!isRepeat)
                             {
                                 bool overlay = OverlayOpen;

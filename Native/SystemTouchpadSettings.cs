@@ -6,14 +6,17 @@ namespace LaptopedWM.Native;
 /// <summary>
 /// Temporarily takes over Windows' shell touchpad gestures while LaptopedWM is running:
 ///   ThreeFingerSlideEnabled -> 0  (no native 3-finger switcher/desktop overlap)
+///   FourFingerSlideEnabled  -> 0  (no native 4-finger desktop switch; 4-finger swipes are ours)
 ///   FourFingerTapEnabled    -> 0  (4-finger tap no longer opens the notification center)
 /// Only those HKCU DWORDs are touched. Their original values (including "was not present") are
 /// backed up in %APPDATA%\LaptopedWM\touchpad-gesture-backup.txt and restored on exit or when
-/// takeover is turned off.
+/// takeover is turned off. A tiny watchdog process (this exe with --touchpad-watchdog &lt;pid&gt;)
+/// waits for this process and restores the backup if it dies without restoring (crash, kill);
+/// a backup left over from a power loss is restored at the next start.
 ///
 /// Windows 11 25H2 caches these settings in Explorer, so a registry write alone only takes
 /// effect after Explorer restarts. On build 26200+ we also notify the undocumented
-/// ImmersiveSettingsCache service (IID_IImmersiveSettingsCache, setting ids 0x11 and 0x10) to
+/// ImmersiveSettingsCache service (IID_IImmersiveSettingsCache, setting ids 0x11, 0x12, 0x10) to
 /// apply changes live. The notification is best-effort and guarded; the registry value still
 /// applies on the next Explorer restart/sign-in if it is unavailable.
 /// </summary>
@@ -21,14 +24,19 @@ internal static class SystemTouchpadSettings
 {
     private const string KeyPath = @"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad";
     private const string ThreeFingerSlide = "ThreeFingerSlideEnabled";
+    private const string FourFingerSlide = "FourFingerSlideEnabled";
     private const string FourFingerTap = "FourFingerTapEnabled";
-    private static readonly string[] ManagedValues = { ThreeFingerSlide, FourFingerTap };
+    private static readonly string[] ManagedValues = { ThreeFingerSlide, FourFingerSlide, FourFingerTap };
     private const int SettingIdFourFingerTap = 0x10;
     private const int SettingIdThreeFingerSlide = 0x11;
+    private const int SettingIdFourFingerSlide = 0x12;
 
     private static readonly string Dir =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LaptopedWM");
     private static readonly string BackupPath = Path.Combine(Dir, "touchpad-gesture-backup.txt");
+    // PID of the process that wrote BackupPath: a watchdog only restores a backup its own parent
+    // wrote (not one a newer instance created after the parent died).
+    private static readonly string OwnerPidPath = Path.Combine(Dir, "touchpad-gesture-owner.txt");
 
     public static bool TakeoverActive { get; private set; }
 
@@ -45,8 +53,9 @@ internal static class SystemTouchpadSettings
                 foreach (string value in ManagedValues)
                     key.SetValue(value, 0, RegistryValueKind.DWord);
                 TakeoverActive = true;
-                Core.Log.Write("Touchpad: disabled Windows 3-finger slides and 4-finger tap while running (restores on exit)");
+                Core.Log.Write("Touchpad: disabled Windows 3-finger slides, 4-finger slides and 4-finger tap while running (restores on exit)");
                 NotifyShellSettingsChanged();
+                StartWatchdog();
             }
             else
             {
@@ -91,9 +100,37 @@ internal static class SystemTouchpadSettings
         }
     }
 
-    private static bool RestoreBackup(bool staleRecovery) =>
-        RestoreFromFile(BackupPath, ApplyBackupToRegistry, NotifyShellSettingsChanged,
+    /// <summary>Watchdog entry: after the owner PID exited, restore the backup it left behind —
+    /// unless a newer instance already wrote its own takeover (owner file names another PID).</summary>
+    public static bool RestoreIfOwnedBy(int ownerPid)
+    {
+        try
+        {
+            if (!File.Exists(BackupPath)) return false;
+            if (File.Exists(OwnerPidPath))
+            {
+                string text = File.ReadAllText(OwnerPidPath).Trim();
+                if (int.TryParse(text, out int owner) && owner != ownerPid) return false;
+            }
+            return RestoreBackup(staleRecovery: true);
+        }
+        catch (Exception ex)
+        {
+            Core.Log.Ex("SystemTouchpadSettings.RestoreIfOwnedBy", ex);
+            return false;
+        }
+    }
+
+    private static bool RestoreBackup(bool staleRecovery)
+    {
+        bool restored = RestoreFromFile(BackupPath, ApplyBackupToRegistry, NotifyShellSettingsChanged,
             message => Core.Log.Write(message), staleRecovery);
+        if (restored)
+        {
+            try { if (File.Exists(OwnerPidPath)) File.Delete(OwnerPidPath); } catch { }
+        }
+        return restored;
+    }
 
     /// <summary>
     /// Restores the backup at <paramref name="backupPath"/> through <paramref name="applyBackup"/>,
@@ -257,6 +294,7 @@ internal static class SystemTouchpadSettings
     {
         Directory.CreateDirectory(Dir);
         File.WriteAllText(BackupPath, FormatBackupText(backup));
+        try { File.WriteAllText(OwnerPidPath, Environment.ProcessId.ToString()); } catch { }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -298,6 +336,35 @@ internal static class SystemTouchpadSettings
     [DllImport("ole32.dll")]
     private static extern int CoInitializeEx(IntPtr pvReserved, uint coInit);
 
+    private static bool _watchdogStarted;
+
+    /// <summary>Launches this exe in --touchpad-watchdog mode, waiting on this process: if it
+    /// exits without restoring the backup (crash, kill, TerminateProcess), the watchdog puts the
+    /// user's touchpad settings back. Started once per process.</summary>
+    private static void StartWatchdog()
+    {
+        if (_watchdogStarted) return;
+        _watchdogStarted = true;
+        try
+        {
+            string? exe = Environment.ProcessPath;
+            if (string.IsNullOrEmpty(exe)) return;
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = $"--touchpad-watchdog {Environment.ProcessId}",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden,
+            };
+            System.Diagnostics.Process.Start(psi);
+        }
+        catch (Exception ex)
+        {
+            Core.Log.Ex("SystemTouchpadSettings.StartWatchdog", ex);
+        }
+    }
+
     private static void NotifyShellSettingsChanged()
     {
         int build = Environment.OSVersion.Version.Build;
@@ -329,8 +396,9 @@ internal static class SystemTouchpadSettings
                 try
                 {
                     int hr3 = cache.OnSettingChanged(SettingIdThreeFingerSlide);
+                    int hr5 = cache.OnSettingChanged(SettingIdFourFingerSlide);
                     int hr4 = cache.OnSettingChanged(SettingIdFourFingerTap);
-                    Core.Log.Write($"Touchpad: notified shell (3-finger=0x{hr3:X8}, 4-finger-tap=0x{hr4:X8})");
+                    Core.Log.Write($"Touchpad: notified shell (3-finger=0x{hr3:X8}, 4-finger-slide=0x{hr5:X8}, 4-finger-tap=0x{hr4:X8})");
                 }
                 finally
                 {

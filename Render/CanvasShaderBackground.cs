@@ -13,13 +13,16 @@ using PixelFormat = Vortice.DCommon.PixelFormat;
 namespace LaptopedWM.Render;
 
 /// <summary>
-/// Renders LaptopedUI's static "ink-marble" shader wallpapers (laptoped-rose-quartz /
+/// Renders LaptopedUI's "ink-marble" shader wallpapers (laptoped-rose-quartz /
 /// laptoped-midnight-violet, GLSL ES 1.00 ported to HLSL) as the infinite canvas background.
-/// The field is a pure function of canvas position, so each 512x512 canvas chunk is baked once
-/// on the GPU (u_camera = chunk origin at canvas scale) and cached as a D2D bitmap; panning and
-/// zooming only blit those cached chunks under the camera transform — no per-frame shader cost
-/// and no repetition as far as you pan. Zoomed-out views bake coarser chunks (LOD) so the
-/// cached area stays proportional to the screen instead of the visible world.
+/// The field is a pure function of canvas position and u_time, and the animation is a loop of
+/// <see cref="CanvasPhases.Count"/> frames (u_time = 2*PI*phase/Count, 5 s per phase). Each
+/// 512x512 canvas chunk is baked once per phase on the GPU and cached as a D2D bitmap; drawing
+/// crossfades phase i into phase i+1 with two blits, so there is no per-frame shader cost.
+/// Phase i+2 is pre-baked a few chunks per frame during the current phase so the 5 s phase
+/// change never stalls. Panning and zooming only blit cached chunks under the camera transform
+/// — no repetition as far as you pan. Zoomed-out views bake coarser chunks (LOD) so the cached
+/// area stays proportional to the screen instead of the visible world.
 /// </summary>
 internal sealed class CanvasShaderBackground : IDisposable
 {
@@ -29,11 +32,15 @@ internal sealed class CanvasShaderBackground : IDisposable
     // visible seams between chunks.
     private const int Pad = 2;
     private const int TexSize = ChunkSize + Pad * 2;
-    private const int MaxChunks = 48; // 48 MB of 512x512-equivalent BGRA textures at most
+    // Three phases of the visible chunk set (current, next, pre-baking after-next) are kept:
+    // ~20 chunks x 3 phases at 1080p is ~61 MB, so 80 textures is enough headroom for a pan.
+    private const int MaxChunks = 80; // ~81 MB of 516x516 BGRA textures at most
     private const int MaxLod = 6;
     // Negative LODs bake supersampled chunks (2^k texels per canvas px) so the shader stays
     // sharp when the canvas is zoomed in past 100%.
     private const int MinLod = -3;
+    // Chunks of the upcoming phase baked per EnsureVisible call (spread over the 5 s phase).
+    private const int PhasePrefetchBudget = 2;
 
     private readonly ID3D11Device _device;
     private readonly ID3D11DeviceContext _ctx;
@@ -52,8 +59,8 @@ internal sealed class CanvasShaderBackground : IDisposable
         public long LastUsed;
     }
 
-    private readonly Dictionary<(int Lod, int X, int Y), Chunk> _chunks = new();
-    private readonly HashSet<(int Lod, int X, int Y)> _visible = new();
+    private readonly Dictionary<(int Lod, int X, int Y, int Phase), Chunk> _chunks = new();
+    private readonly HashSet<(int Lod, int X, int Y, int Phase)> _visible = new();
     private string _palette = "";
     private bool _broken;
 
@@ -65,18 +72,23 @@ internal sealed class CanvasShaderBackground : IDisposable
     }
 
     public bool Broken => _broken;
+    public int ChunkCount => _chunks.Count;
+    public long BakeCount => _bakes;
+    private long _bakes;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct CanvasParams
     {
         public Vector2 Origin;
         public Vector2 Size;
+        public float Time;
+        public Vector3 _pad;
     }
 
-    /// <summary>Bakes any canvas chunks missing for the current view. Call before the D2D
-    /// BeginDraw of the frame; returns false when the shader path failed (caller falls back to
+    /// <summary>Bakes any canvas chunks missing for the current view and phase. Call before the
+    /// D2D BeginDraw of the frame; returns false when the shader path failed (caller falls back to
     /// the regular background).</summary>
-    public bool EnsureVisible(string palette, Camera camera)
+    public bool EnsureVisible(string palette, Camera camera, double seconds)
     {
         if (_broken) return false;
         if (!EnsurePipeline()) return false;
@@ -92,10 +104,7 @@ internal sealed class CanvasShaderBackground : IDisposable
         int lod = Math.Clamp((int)MathF.Round(-MathF.Log2(zoom)), MinLod, MaxLod);
         float worldChunk = ChunkSize * MathF.Pow(2f, lod);
 
-        Vector2 a = camera.ScreenToWorld(Vector2.Zero);
-        Vector2 b = camera.ScreenToWorld(camera.Viewport);
-        float minX = MathF.Min(a.X, b.X), maxX = MathF.Max(a.X, b.X);
-        float minY = MathF.Min(a.Y, b.Y), maxY = MathF.Max(a.Y, b.Y);
+        GetCoveredWorldRect(camera, out float minX, out float maxX, out float minY, out float maxY);
         int x0 = ClampCell(MathF.Floor(minX / worldChunk));
         int x1 = ClampCell(MathF.Floor(maxX / worldChunk));
         int y0 = ClampCell(MathF.Floor(minY / worldChunk));
@@ -107,20 +116,38 @@ internal sealed class CanvasShaderBackground : IDisposable
             x0 = mx - 2; x1 = mx + 2; y0 = my - 2; y1 = my + 2;
         }
 
+        CanvasPhases.At(seconds, out int phase, out _);
+        int next = CanvasPhases.Next(phase);
+        int afterNext = CanvasPhases.Next(next);
+
         long now = Environment.TickCount64;
         _visible.Clear();
+        // The two phases on screen right now must exist immediately.
         for (int cy = y0; cy <= y1; cy++)
         {
             for (int cx = x0; cx <= x1; cx++)
             {
-                var key = (lod, cx, cy);
-                _visible.Add(key);
-                if (_chunks.TryGetValue(key, out Chunk? existing))
+                if (!EnsureChunk(ps, (lod, cx, cy, phase), worldChunk, now)) return false;
+                if (!EnsureChunk(ps, (lod, cx, cy, next), worldChunk, now)) return false;
+            }
+        }
+
+        // Pre-bake the phase after next a few chunks per frame, so the 5 s phase change has
+        // nothing left to bake all at once.
+        int budget = PhasePrefetchBudget;
+        for (int cy = y0; cy <= y1 && budget > 0; cy++)
+        {
+            for (int cx = x0; cx <= x1 && budget > 0; cx++)
+            {
+                var key = (lod, cx, cy, afterNext);
+                if (_chunks.TryGetValue(key, out Chunk? cached))
                 {
-                    existing.LastUsed = now;
+                    cached.LastUsed = now;
+                    _visible.Add(key);
                     continue;
                 }
-                if (!TryBakeChunk(ps, key, worldChunk, now)) return false;
+                if (!EnsureChunk(ps, key, worldChunk, now)) return false;
+                budget--;
             }
         }
 
@@ -128,32 +155,102 @@ internal sealed class CanvasShaderBackground : IDisposable
         return true;
     }
 
+    private bool EnsureChunk(ID3D11PixelShader ps, (int Lod, int X, int Y, int Phase) key, float worldChunk, long now)
+    {
+        _visible.Add(key);
+        if (_chunks.TryGetValue(key, out Chunk? existing))
+        {
+            existing.LastUsed = now;
+            return true;
+        }
+        return TryBakeChunk(ps, key, worldChunk, now);
+    }
+
     private static int ClampCell(float cell) => (int)Math.Clamp(cell, -4096f, 4096f);
 
-    /// <summary>Draws the cached chunks for the current view in world space. Call between the
-    /// frame's BeginDraw/EndDraw with the canvas transform not yet applied.</summary>
-    public void Draw(Camera camera, float opacity)
+    /// <summary>World-space rect the chunks must cover: the viewport plus the largest drift
+    /// excursion (screen-space shift of ±2.912% W / ±1.792% H at scale 1; the 1.05 scale only
+    /// shrinks the sampled world rect). Drift is a screen-space transform, so the margin is added
+    /// in screen pixels before mapping to world.</summary>
+    private static void GetCoveredWorldRect(Camera camera, out float minX, out float maxX, out float minY, out float maxY)
+    {
+        float marginX = camera.Viewport.X * CanvasDrift.OffsetXFrac + 2f;
+        float marginY = camera.Viewport.Y * CanvasDrift.OffsetYFrac + 2f;
+        Vector2 a = camera.ScreenToWorld(new Vector2(-marginX, -marginY));
+        Vector2 b = camera.ScreenToWorld(new Vector2(camera.Viewport.X + marginX, camera.Viewport.Y + marginY));
+        minX = MathF.Min(a.X, b.X); maxX = MathF.Max(a.X, b.X);
+        minY = MathF.Min(a.Y, b.Y); maxY = MathF.Max(a.Y, b.Y);
+    }
+
+    /// <summary>Draws the cached chunks for the current view in world space, with the slow
+    /// screen-space drift applied (translate + tiny scale about the viewport centre, matching
+    /// LaptopedUI's wallpaper animation). The current shader phase is drawn opaque and the next
+    /// phase again at alpha = blend fraction, which crossfades linearly between the two baked
+    /// frames. Call between the frame's BeginDraw/EndDraw with the canvas transform not yet
+    /// applied.</summary>
+    public void Draw(Camera camera, float opacity, double seconds)
     {
         if (_chunks.Count == 0) return;
-        Vector2 a = camera.ScreenToWorld(Vector2.Zero);
-        Vector2 b = camera.ScreenToWorld(camera.Viewport);
-        float minX = MathF.Min(a.X, b.X), maxX = MathF.Max(a.X, b.X);
-        float minY = MathF.Min(a.Y, b.Y), maxY = MathF.Max(a.Y, b.Y);
+        GetCoveredWorldRect(camera, out float minX, out float maxX, out float minY, out float maxY);
+
+        CanvasPhases.At(seconds, out int phase, out float blend);
+        int next = CanvasPhases.Next(phase);
+        float zoom = MathF.Max(0.02f, camera.Zoom);
+        int lod = Math.Clamp((int)MathF.Round(-MathF.Log2(zoom)), MinLod, MaxLod);
+        CanvasDrift.Sample(seconds, out float offsetX, out float offsetY, out float scale);
+        Vector2 center = camera.Viewport * 0.5f;
+        Vector2 driftOffset = new(offsetX * camera.Viewport.X, offsetY * camera.Viewport.Y);
+        Matrix3x2 drift = Matrix3x2.CreateTranslation(-center) *
+                          Matrix3x2.CreateScale(scale) *
+                          Matrix3x2.CreateTranslation(center + driftOffset);
 
         Matrix3x2 saved = _d2d.Transform;
-        _d2d.Transform = camera.WorldMatrix;
+        _d2d.Transform = camera.WorldMatrix * drift;
         var rt = (ID2D1RenderTarget)_d2d;
+
+        // Pass 1: the current phase, opaque. Chunks overlap by their padded apron so the
+        // bilinear-filtered edges are seamless.
         foreach (var (key, c) in _chunks)
         {
-            float ws = c.WorldSize;
-            float texel = ws / ChunkSize;
-            float ext = ws * TexSize / ChunkSize;
-            float x = key.X * ws - Pad * texel, y = key.Y * ws - Pad * texel;
-            if (x + ext <= minX || x >= maxX || y + ext <= minY || y >= maxY) continue;
-            rt.DrawBitmap(c.Bitmap, new Rect(x, y, ext, ext), opacity,
-                BitmapInterpolationMode.Linear, new Rect(0, 0, TexSize, TexSize));
+            // Only the current level of detail: chunks from a previous zoom level can still be
+            // cached and would otherwise draw on top of the current set as mismatched squares.
+            if (key.Lod != lod || key.Phase != phase) continue;
+            DrawChunk(rt, key, c, minX, maxX, minY, maxY, opacity, clipToNominalRect: false);
+        }
+
+        // Pass 2: the next phase at alpha = blend fraction, which crossfades linearly over the
+        // opaque pass. Every chunk is clipped to its own nominal rect so the overlapping aprons
+        // of neighbouring chunks never double-blend: interleaving the two phases per chunk or
+        // double-blending aprons showed up as flickering rectangular seams.
+        bool drawNext = blend > 0.001f;
+        if (drawNext)
+        {
+            foreach (var (key, c) in _chunks)
+            {
+                if (key.Lod != lod || key.Phase != next) continue;
+                float ws = c.WorldSize;
+                float nx = key.X * ws, ny = key.Y * ws;
+                if (nx + ws <= minX || nx >= maxX || ny + ws <= minY || ny >= maxY) continue;
+                _d2d.PushAxisAlignedClip(new Rect(nx, ny, ws, ws), AntialiasMode.Aliased);
+                DrawChunk(rt, key, c, minX, maxX, minY, maxY, opacity * blend, clipToNominalRect: true);
+                _d2d.PopAxisAlignedClip();
+            }
         }
         _d2d.Transform = saved;
+    }
+
+    private static bool DrawChunk(ID2D1RenderTarget rt, (int Lod, int X, int Y, int Phase) key, Chunk c,
+        float minX, float maxX, float minY, float maxY, float opacity, bool clipToNominalRect)
+    {
+        float ws = c.WorldSize;
+        float texel = ws / ChunkSize;
+        float ext = ws * TexSize / ChunkSize;
+        float x = key.X * ws - Pad * texel, y = key.Y * ws - Pad * texel;
+        if (!clipToNominalRect && (x + ext <= minX || x >= maxX || y + ext <= minY || y >= maxY))
+            return false;
+        rt.DrawBitmap(c.Bitmap, new Rect(x, y, ext, ext), opacity,
+            BitmapInterpolationMode.Linear, new Rect(0, 0, TexSize, TexSize));
+        return true;
     }
 
     private bool EnsurePipeline()
@@ -196,7 +293,7 @@ internal sealed class CanvasShaderBackground : IDisposable
         catch (Exception ex) { Fail("CreatePixelShader", ex); return null; }
     }
 
-    private bool TryBakeChunk(ID3D11PixelShader ps, (int Lod, int X, int Y) key, float worldSize, long now)
+    private bool TryBakeChunk(ID3D11PixelShader ps, (int Lod, int X, int Y, int Phase) key, float worldSize, long now)
     {
         ID3D11Texture2D? tex = null;
         ID2D1Bitmap? bmp = null;
@@ -225,6 +322,7 @@ internal sealed class CanvasShaderBackground : IDisposable
             {
                 Origin = new Vector2(extX, extY),
                 Size = new Vector2(extSize, extSize),
+                Time = CanvasPhases.Angle(key.Phase),
             };
             _ctx.UpdateSubresource<CanvasParams>(in p, _cbuf!, 0, 0, 0, null);
             using (ID3D11RenderTargetView rtv = _device.CreateRenderTargetView(tex))
@@ -252,6 +350,7 @@ internal sealed class CanvasShaderBackground : IDisposable
             }
 
             _chunks[key] = new Chunk { Texture = tex, Bitmap = bmp, WorldSize = worldSize, LastUsed = now };
+            _bakes++;
             return true;
         }
         catch (Exception ex)
@@ -265,7 +364,7 @@ internal sealed class CanvasShaderBackground : IDisposable
 
     private void Evict()
     {
-        var victims = new List<(int Lod, int X, int Y)>();
+        var victims = new List<(int Lod, int X, int Y, int Phase)>();
         foreach (var key in _chunks.Keys)
             if (!_visible.Contains(key)) victims.Add(key);
         victims.Sort((l, r) => _chunks[l].LastUsed.CompareTo(_chunks[r].LastUsed));
@@ -274,7 +373,7 @@ internal sealed class CanvasShaderBackground : IDisposable
             RemoveChunk(victims[i]);
     }
 
-    private void RemoveChunk((int Lod, int X, int Y) key)
+    private void RemoveChunk((int Lod, int X, int Y, int Phase) key)
     {
         if (!_chunks.Remove(key, out Chunk? c)) return;
         try { c.Bitmap.Dispose(); } catch { }
@@ -407,6 +506,8 @@ cbuffer CanvasParams : register(b0)
 {
     float2 canvasOrigin;
     float2 chunkSize;
+    float u_time;
+    float3 _pad;
 };
 
 //__PALETTE__
@@ -521,15 +622,18 @@ float4 PSMain(VSOut i) : SV_Target
     float2 canvas = i.uv * chunkSize + canvasOrigin;
     float2 p = float2(0.94 * canvas.x + 0.34 * canvas.y, -0.34 * canvas.x + 0.94 * canvas.y) * SCALE;
 
-    float density = fbm(p * 0.16 + 3.71, 2);
+    // LaptopedUI's time loop: u_time is in radians and everything is 2*PI-periodic.
+    float2 flow = float2(cos(u_time), sin(u_time)) * 0.25;
 
-    float wx = fbm(p + float2(1.7, 9.2), 3);
-    float wy = fbm(p + float2(8.3, 2.8), 3);
+    float density = fbm(p * 0.16 + 3.71 + flow * 0.35, 2);
+
+    float wx = fbm(p + float2(1.7, 9.2) + flow, 3);
+    float wy = fbm(p + float2(8.3, 2.8) + flow.yx, 3);
     float2 q = p + float2(wx, wy) * WARP;
 
     q *= float2(1.0 + STREAK, 1.0 - STREAK * 0.55);
 
-    float body = fbm(q + 4.6, OCT_BODY);
+    float body = fbm(q + 4.6 + flow * 0.55, OCT_BODY);
     float fil = turb(q * FIL_SCALE + 11.0, OCT_FIL);
     float thread = ss(0.21, 0.02, fil);
 

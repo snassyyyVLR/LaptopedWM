@@ -62,17 +62,15 @@ internal static class TouchpadDebug
 ///
 /// Events report RAW physical-gesture values; the subscriber (OverlayForm.Touchpad.cs) applies
 /// calibration and the TrackpadPanSpeed / TrackpadZoomSpeed multipliers:
-///   Pan      : reserved for continuous pan events. The controller currently claims 3-finger
-///              manipulations only to keep the shell from acting on them while the overlay is
-///              open; 3-finger swipes themselves are recognised by TouchpadRawInput so they can
-///              open, step and commit LaptopedWM's switcher. (No Pan events are raised today.)
+///   Pan      : not raised; 3-finger free panning comes from TouchpadRawInput's contact deltas.
 ///   Zoom     : (anchor, scale). anchor is PointerPoint.Position as reported for the touchpad
 ///              pointer (may be device-local rather than client pixels; Vector2.Zero when
 ///              unknown - the caller falls back to the viewport centre). scale is a
 ///              multiplicative factor for this event (1.0 = no change, &gt;1 = fingers apart).
 ///              Raised for 3-finger pinch only.
 ///   Swipe    : 4-finger threshold swipe completed. Direction is the physical finger direction
-///              (fingers moving left =&gt; NavKey.Left, up =&gt; NavKey.Up, ...).
+///              (fingers moving left =&gt; NavKey.Left, up =&gt; NavKey.Up, ...); the second
+///              argument is the cumulative pan vector for picking a window in that direction.
 ///   PinchIn  : 4-finger pinch completed with cumulative scale &lt;= PinchInThreshold.
 ///   PinchOut : 4-finger pinch completed with cumulative scale &gt;= PinchOutThreshold.
 ///   Tap      : 3 or 4 finger tap from TouchpadGlobalAction.ThreeFingerTap/FourFingerTap.
@@ -106,7 +104,8 @@ internal sealed class TouchpadGestures : IDisposable
     public bool IsAvailable { get; private set; }
 
     public event Action<Vector2, float>? Zoom;
-    public event Action<NavKey>? Swipe;
+    /// <summary>4-finger swipe completed: dominant axis and the cumulative pan vector (screen DIPs).</summary>
+    public event Action<NavKey, Vector2>? Swipe;
     public event Action? PinchIn;
     public event Action? PinchOut;
     public event Action<int>? Tap;
@@ -195,10 +194,10 @@ internal sealed class TouchpadGestures : IDisposable
         Zoom?.Invoke(anchor, scale);
     }
 
-    private void OnBackendSwipe(NavKey dir)
+    private void OnBackendSwipe(NavKey dir, Vector2 translation)
     {
         if (_disposed || !_active) return;
-        Swipe?.Invoke(dir);
+        Swipe?.Invoke(dir, translation);
     }
 
     private void OnBackendPinchIn()
@@ -245,7 +244,7 @@ internal sealed class TouchpadGestures : IDisposable
         public bool Created { get; }
 
         public event Action<Vector2, float>? ZoomDelta;
-        public event Action<NavKey>? SwipeDone;
+        public event Action<NavKey, Vector2>? SwipeDone;
         public event Action? PinchInDone;
         public event Action? PinchOutDone;
         public event Action<int>? TapDone;
@@ -554,7 +553,7 @@ internal sealed class TouchpadGestures : IDisposable
                                 ? (trans.X < 0f ? NavKey.Left : NavKey.Right)
                                 : (trans.Y < 0f ? NavKey.Up : NavKey.Down);
                             TouchpadDebug.Write($"swipe {dir} (swipeScore={swipeScore:0.##} pinchScore={pinchScore:0.##})");
-                            SwipeDone?.Invoke(dir);
+                            SwipeDone?.Invoke(dir, trans);
                         }
                         else if (pinchInHit)
                         {

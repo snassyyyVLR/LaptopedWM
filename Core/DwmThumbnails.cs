@@ -80,10 +80,12 @@ internal sealed class DwmThumbnailHost : IDisposable
 
             if (!_entries.TryGetValue(t.SourceHwnd, out Entry? e))
             {
-                if (DwmThumbnails.DwmRegisterThumbnail(_destHwnd, t.SourceHwnd, out IntPtr thumb) != 0)
+                int hr = DwmThumbnails.DwmRegisterThumbnail(_destHwnd, t.SourceHwnd, out IntPtr thumb);
+                if (hr != 0)
                 {
                     // Source cannot be thumbnailed (e.g. protected/cloaked); keep the fail marker so
                     // we do not retry it every frame. Cleared when the canvas hides.
+                    Log.Write($"dwm-thumb: register failed src=0x{t.SourceHwnd.ToInt64():X} hr=0x{hr:X8}");
                     _entries[t.SourceHwnd] = new Entry { Failed = true };
                     continue;
                 }

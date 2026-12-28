@@ -216,8 +216,9 @@ internal sealed class TouchpadSwipeTracker
             return null;
         }
 
-        // Four or more fingers: only an idle gesture starts a four-finger one; a fourth finger
-        // appearing mid three-finger swipe cancels a switch or hands the gesture to Windows.
+        // Four or more fingers: a fourth finger landing right after three (fingers rarely touch
+        // down simultaneously) still starts the four-finger gesture; a fourth finger appearing
+        // mid three-finger swipe cancels the switch.
         if (n > 3)
         {
             if (_kind == StateKind.Switching)
@@ -225,7 +226,7 @@ internal sealed class TouchpadSwipeTracker
                 _kind = StateKind.Done;
                 return TouchpadAction.Cancel;
             }
-            if (_kind == StateKind.Idle && n == 4)
+            if ((_kind == StateKind.Idle || _kind == StateKind.Armed) && n == 4)
             {
                 (float x, float y) = Centroid(points);
                 _kind = StateKind.FourArmed;

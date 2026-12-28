@@ -330,6 +330,9 @@ internal sealed partial class OverlayForm : Form
 
         Application.Idle += OnIdle;
         Application.ApplicationExit += OnApplicationExit;
+        // If a previous run was killed/failed to clean up, drop any topmost flags we placed on
+        // app windows so they do not stay stacked above the canvas and each other.
+        LoadOwnedTopMostAndRecover();
 
         _hook = new AltTabHook { SummonMods = AppTheme.SummonMods, SummonKey = AppTheme.SummonKey };
         ApplyHotkeys();
@@ -781,7 +784,9 @@ internal sealed partial class OverlayForm : Form
     private void RefreshFullRateWindows()
     {
         _fullRateHwnds.Clear();
-        if (AppTheme.FullRatePreviewApps.Count > 0)
+        // DWM thumbnails draw the tiles; the WGC captures only feed fallback previews and
+        // snapshots at a low cadence, so no app needs a 60 fps capture there.
+        if (!_useDwmThumbnails && AppTheme.FullRatePreviewApps.Count > 0)
             foreach (var it in _allWindows)
             {
                 // Minimized windows are not rendered live; skip them so they do not keep the
@@ -2705,9 +2710,59 @@ internal sealed partial class OverlayForm : Form
             ok = WindowScanner.Activate(hwnd);
             tries++;
         }
+        if (NativeMethods.GetForegroundWindow() != hwnd)
+        {
+            // LaptopedWM itself is not the foreground process (e.g. switching while an app window
+            // is focused in the always-open desktop): Windows' foreground lock refuses
+            // SetForegroundWindow even with the lock timeout zeroed. Attach our input queue to
+            // the foreground thread for this one call, the same way StealForeground does.
+            ok = AttachForegroundActivate(hwnd);
+            if (NativeMethods.GetForegroundWindow() != hwnd) Thread.Sleep(12);
+        }
         IntPtr fg = NativeMethods.GetForegroundWindow();
         if (fg != hwnd)
             Core.Log.Write($"commit MISS target=0x{hwnd:X} sfw={ok} fg=0x{fg:X} tries={tries}");
+    }
+
+    /// <summary>Foreground activation fallback for a background process: temporarily attach to
+    /// the current foreground thread and the target's thread, zero the lock timeout, and give the
+    /// target the foreground.</summary>
+    private static bool AttachForegroundActivate(IntPtr hwnd)
+    {
+        uint my = NativeMethods.GetCurrentThreadId();
+        IntPtr fg = NativeMethods.GetForegroundWindow();
+        uint fgThread = fg != IntPtr.Zero ? NativeMethods.GetWindowThreadProcessId(fg, out _) : 0;
+        uint targetThread = NativeMethods.GetWindowThreadProcessId(hwnd, out _);
+        bool a1 = false, a2 = false, a3 = false;
+        uint prevTimeout = 0;
+        bool gotTimeout = NativeMethods.SystemParametersInfoGet(NativeMethods.SPI_GETFOREGROUNDLOCKTIMEOUT, 0, ref prevTimeout, 0);
+        try
+        {
+            if (fgThread != 0 && fgThread != my) a1 = NativeMethods.AttachThreadInput(my, fgThread, true);
+            if (targetThread != 0 && targetThread != my && targetThread != fgThread)
+                a2 = NativeMethods.AttachThreadInput(my, targetThread, true);
+            if (fgThread != 0 && targetThread != 0 && fgThread != targetThread)
+                a3 = NativeMethods.AttachThreadInput(fgThread, targetThread, true);
+            NativeMethods.SystemParametersInfoSet(NativeMethods.SPI_SETFOREGROUNDLOCKTIMEOUT, 0, IntPtr.Zero, 0);
+            NativeMethods.BringWindowToTop(hwnd);
+            bool ok = NativeMethods.SetForegroundWindow(hwnd);
+            if (!ok)
+            {
+                NativeMethods.keybd_event((byte)NativeMethods.VK_MENU, 0, 0, UIntPtr.Zero);
+                NativeMethods.keybd_event((byte)NativeMethods.VK_MENU, 0, NativeMethods.KEYEVENTF_KEYUP, UIntPtr.Zero);
+                ok = NativeMethods.SetForegroundWindow(hwnd);
+            }
+            return ok;
+        }
+        catch { return false; }
+        finally
+        {
+            if (gotTimeout)
+                NativeMethods.SystemParametersInfoSet(NativeMethods.SPI_SETFOREGROUNDLOCKTIMEOUT, 0, (IntPtr)prevTimeout, 0);
+            if (a3) NativeMethods.AttachThreadInput(fgThread, targetThread, false);
+            if (a2) NativeMethods.AttachThreadInput(my, targetThread, false);
+            if (a1) NativeMethods.AttachThreadInput(my, fgThread, false);
+        }
     }
 
     private static void ApplyTunables()
@@ -3104,15 +3159,13 @@ internal sealed partial class OverlayForm : Form
             _touchpadRaw = raw;
             TouchpadDebug.Write($"InitializeRawTouchpad: available={raw.IsAvailable}");
 
-            raw.SwitchApps += back => PostToUi(() => OnSwipeSwitchApps(back));
-            raw.Step += back => PostToUi(() => OnSwipeStep(back));
-            raw.Commit += () => PostToUi(OnSwipeCommit);
-            raw.Cancel += () => PostToUi(OnSwipeCancel);
-            raw.SwipeUp += () => PostToUi(OnSwipeUp);
-            raw.SwipeDown += () => PostToUi(OnSwipeDown);
             raw.FourSwipe += dir => PostToUi(() => OnRawFourSwipe(dir));
             raw.FourTap += () => PostToUi(OnRawFourTap);
             raw.TwoFingerPan += (dx, dy) => PostToUi(() => OnRawTwoFingerPan(dx, dy));
+            raw.ThreeFingerPan += (dx, dy) => PostToUi(() => OnRawThreeFingerPan(dx, dy));
+            // Two-finger pan belongs to the canvas only: over a focused app window the app
+            // keeps its own two-finger scroll.
+            raw.TwoFingerPanAllowed = () => _open && !_committing && PointerOverCanvas();
 
             _swipeDismissTimer.Tick += SwipeDismissTick;
         }
@@ -3123,12 +3176,40 @@ internal sealed partial class OverlayForm : Form
         }
     }
 
-    /// <summary>Two-finger scroll from the precision touchpad while a screen-covering focused
-    /// window leaves no exposed canvas: pans the canvas (and hands focus back to the canvas so
-    /// the window reverts to its preview).</summary>
+    /// <summary>True when the pointer is over this overlay's own surface (the canvas), not over
+    /// a real app window or shell surface on top of it.</summary>
+    private bool PointerOverCanvas()
+    {
+        if (!_open) return false;
+        Point screen = Cursor.Position;
+        IntPtr hit = NativeMethods.WindowFromPoint(new NativeMethods.POINT { X = screen.X, Y = screen.Y });
+        if (hit == IntPtr.Zero) return false;
+        IntPtr root = NativeMethods.GetAncestor(hit, NativeMethods.GA_ROOT);
+        if (root == IntPtr.Zero) root = hit;
+        return root == Handle;
+    }
+
+    /// <summary>Two-finger scroll from the precision touchpad on the canvas: pans the canvas
+    /// (and hands focus back to the canvas so a focused window reverts to its preview). Over a
+    /// real app window the raw listener stays out of the way and the app scrolls itself.</summary>
     private void OnRawTwoFingerPan(float dx, float dy)
     {
-        if (!_open || _committing || _touchpadRaw == null || !_touchpadRaw.TwoFingerPanActive) return;
+        if (!_open || _committing || _touchpadRaw == null) return;
+        if (!PointerOverCanvas()) return;
+        ApplyRawPanDelta(dx, dy);
+    }
+
+    /// <summary>Three-finger drag: free canvas pan in any direction, anywhere (also while a
+    /// focused app window sits over the canvas).</summary>
+    private void OnRawThreeFingerPan(float dx, float dy)
+    {
+        if (!_open || _committing) return;
+        if (!AppTheme.TrackpadEnabled || !AppTheme.GestureThreeFingerSwipes) return;
+        ApplyRawPanDelta(dx, dy);
+    }
+
+    private void ApplyRawPanDelta(float dx, float dy)
+    {
         Vector2 delta = new Vector2(dx * Math.Max(1, ClientSize.Width) * 0.9f,
                                     dy * Math.Max(1, ClientSize.Height) * 1.5f);
         if (delta.LengthSquared() < 0.04f) return;
@@ -3274,96 +3355,21 @@ internal sealed partial class OverlayForm : Form
         }
     }
 
-    private void OnSwipeSwitchApps(bool back)
-    {
-        if (_committing) return;
-        if (!AppTheme.TrackpadEnabled || !AppTheme.GestureThreeFingerSwipes) return;
-        StartSwipeSwitching();
-        DismissExplorerSwitcher();
-        if (!_open) OnAltTab(false);
-        if (_open) CycleSelection(back);
-    }
-
-    private void OnSwipeStep(bool back)
-    {
-        if (!_open || _committing) return;
-        if (!AppTheme.TrackpadEnabled || !AppTheme.GestureThreeFingerSwipes) return;
-        CycleSelection(back);
-    }
-
-    private void OnSwipeCommit()
-    {
-        if (!_swipeSwitching) return;
-        StopSwipeSwitching();
-        if (!_open || _committing) return;
-        if (!AppTheme.TrackpadEnabled || !AppTheme.GestureThreeFingerSwipes) return;
-        if (_selected >= 0) BeginCommit(_selected);
-        else CloseOverlay(false);
-    }
-
-    private void OnSwipeCancel()
-    {
-        if (!_swipeSwitching) return;
-        StopSwipeSwitching();
-        if (_open && AppTheme.TrackpadEnabled && AppTheme.GestureThreeFingerSwipes) CloseOverlay(false);
-    }
-
-    private void OnSwipeUp()
-    {
-        if (_committing) return;
-        if (!AppTheme.TrackpadEnabled || !AppTheme.GestureThreeFingerSwipes) return;
-
-        // Closed: three-finger swipe up replaces Task View with LaptopedWM's overview (matching
-        // the Windows "Task View" gesture). If the shell's Task View still appears, the swipe
-        // dismissal timer closes it with Escape and brings the overlay back.
-        if (!_open)
-        {
-            StartSwipeSwitching();
-            OnAltTab(false);
-            if (_open) ToggleOverview();
-            return;
-        }
-
-        if (_editingPin != null) return;
-        ToggleOverview();
-    }
-
-    private void OnSwipeDown()
-    {
-        if (_committing) return;
-        if (!AppTheme.TrackpadEnabled || !AppTheme.GestureThreeFingerSwipes) return;
-        if (!_open)
-        {
-            // Windows' native 3-finger slide is disabled during takeover, so keep "swipe down =
-            // Show Desktop" working ourselves.
-            if (AppTheme.TrackpadEnabled && AppTheme.TakeOverSystemTouchpadGestures)
-                ToggleShowDesktop();
-            return;
-        }
-        if (_editingPin != null) return;
-        ToggleHome();
-    }
-
-    private static void ToggleShowDesktop()
-    {
-        try
-        {
-            var tag = (UIntPtr)NativeMethods.OwnInjectedTag;
-            NativeMethods.keybd_event((byte)NativeMethods.VK_LWIN, 0, 0, tag);
-            NativeMethods.keybd_event((byte)NativeMethods.VK_D, 0, 0, tag);
-            NativeMethods.keybd_event((byte)NativeMethods.VK_D, 0, NativeMethods.KEYEVENTF_KEYUP, tag);
-            NativeMethods.keybd_event((byte)NativeMethods.VK_LWIN, 0, NativeMethods.KEYEVENTF_KEYUP, tag);
-        }
-        catch (Exception ex) { Core.Log.Ex("ToggleShowDesktop", ex); }
-    }
-
     private void OnRawFourSwipe(NavKey dir)
     {
-        // While open, the Windows 11 touchpad controller owns four-finger gestures
-        // (focus-nearest / pinch / overview / home). Left/right while closed stay Windows'
-        // virtual-desktop switch; up/down open LaptopedWM's overview.
-        if (_open || _committing) return;
+        // 4-finger swipe: snap to the nearest window in the direction of the pan and focus it.
+        // Fingers moving left pan the canvas left (content follows the fingers), which brings
+        // the windows to the RIGHT into view, so the switch direction is opposite the finger
+        // direction. The raw tracker is the authoritative four-finger source (the OS gesture
+        // controller misses staggered finger placement); it fires once per gesture.
+        if (_committing) return;
         if (!AppTheme.TrackpadEnabled || !AppTheme.GestureFourFingerSwipes) return;
+        if (_open)
+        {
+            if (dir is NavKey.Left or NavKey.Right or NavKey.Up or NavKey.Down)
+                SwitchWindowInDirection(-DirectionVector(dir));
+            return;
+        }
         if (dir is NavKey.Left or NavKey.Right) return;
         StartSwipeSwitching();
         OnAltTab(false);
@@ -3402,14 +3408,21 @@ internal sealed partial class OverlayForm : Form
 
     private void OnTouchpadFocusNearest(NavKey dir)
     {
-        if (!_open || _committing || _editingPin != null) return;
-        MoveSelection(dir);
+        if (!_open || _committing || _editingPin != null || _settings != null) return;
+        SwitchWindowInDirection(DirectionVector(dir));
     }
 
+    /// <summary>Alt+Tab / Alt+Shift+Tab: move to the nearest window to the right / left of the
+    /// current selection (spatial, not Windows' MRU order), wrapping at the ends so repeated
+    /// presses visit every window.</summary>
     private void CycleSelection(bool shift)
     {
-        if (_items.Count == 0 || _committing) return;
-        _selected = (_selected + (shift ? -1 : 1) + _items.Count) % _items.Count;
+        if (_items.Count == 0 || _committing || _items.Count == 1) return;
+        Vector2 dir = DirectionVector(shift ? NavKey.Left : NavKey.Right);
+        int best = PickFromSelection(dir, currentDesktopOnly: true);
+        if (best < 0) best = SpatialNav.PickWrapAround(ItemCenters(), _selected, dir, IsCurrentDesktopItem);
+        if (best < 0 || best == _selected) return;
+        _selected = best;
         _camera.PanTargetTo(_items[_selected].WorldCenter);
     }
 
@@ -3645,34 +3658,63 @@ internal sealed partial class OverlayForm : Form
         if (_items.Count == 0) return;
         if (_selected < 0) { _selected = 0; _camera.CenterOn(_items[0].WorldCenter); return; }
 
-        Vector2 from = _items[_selected].WorldCenter;        int best = -1;
-        float bestScore = float.MaxValue;
-
-        for (int i = 0; i < _items.Count; i++)
-        {
-            if (i == _selected) continue;
-            Vector2 d = _items[i].WorldCenter - from;
-            bool ok = dir switch
-            {
-                NavKey.Left => d.X < -1,
-                NavKey.Right => d.X > 1,
-                NavKey.Up => d.Y < -1,
-                NavKey.Down => d.Y > 1,
-                _ => false,
-            };
-            if (!ok) continue;
-
-            float along = dir is NavKey.Left or NavKey.Right ? MathF.Abs(d.X) : MathF.Abs(d.Y);
-            float perp = dir is NavKey.Left or NavKey.Right ? MathF.Abs(d.Y) : MathF.Abs(d.X);
-            float score = along + perp * 2f;
-            if (score < bestScore) { bestScore = score; best = i; }
-        }
-
+        int best = PickFromSelection(DirectionVector(dir));
         if (best >= 0)
         {
             _selected = best;
             _camera.PanTargetTo(_items[_selected].WorldCenter);
         }
+    }
+
+    private static Vector2 DirectionVector(NavKey dir) => dir switch
+    {
+        NavKey.Left => new Vector2(-1f, 0f),
+        NavKey.Right => new Vector2(1f, 0f),
+        NavKey.Up => new Vector2(0f, -1f),
+        NavKey.Down => new Vector2(0f, 1f),
+        _ => Vector2.Zero,
+    };
+
+    private List<Vector2> ItemCenters()
+    {
+        var centers = new List<Vector2>(_items.Count);
+        foreach (WindowItem it in _items) centers.Add(it.WorldCenter);
+        return centers;
+    }
+
+    private int PickFromSelection(Vector2 direction, bool currentDesktopOnly = false) =>
+        currentDesktopOnly
+            ? SpatialNav.PickInDirection(ItemCenters(), _selected, direction, IsCurrentDesktopItem)
+            : SpatialNav.PickInDirection(ItemCenters(), _selected, direction);
+
+    private bool IsCurrentDesktopItem(int i) => i >= 0 && i < _items.Count && !_items[i].IsOtherDesktop;
+
+    /// <summary>
+    /// Switches to the nearest window in <paramref name="direction"/>: selects it and gives it
+    /// focus — focus-in-place under the always-open desktop (canvas stays behind), or the normal
+    /// commit (zoom into the tile and activate) for the standalone overlay. Only windows on the
+    /// current virtual desktop count (the shelf previews of other desktops are not switch targets).
+    /// </summary>
+    private bool SwitchWindowInDirection(Vector2 direction)
+    {
+        if (_committing || _items.Count == 0) return false;
+        int idx = _selected >= 0 ? PickFromSelection(direction, currentDesktopOnly: true) : FirstCurrentDesktopItem();
+        // Nothing further that way: wrap to the opposite end so repeated presses/swipes visit
+        // every window on the current desktop (leftmost/rightmost/topmost/bottom-most).
+        if (idx < 0 && _selected >= 0)
+            idx = SpatialNav.PickWrapAround(ItemCenters(), _selected, direction, IsCurrentDesktopItem);
+        if (idx < 0 || idx >= _items.Count) return false;
+        _selected = idx;
+        if (_alwaysOpen && _exitRequested == 0) FocusTileInPlace(idx);
+        else BeginCommit(idx);
+        return true;
+    }
+
+    private int FirstCurrentDesktopItem()
+    {
+        for (int i = 0; i < _items.Count; i++)
+            if (!_items[i].IsOtherDesktop) return i;
+        return -1;
     }
 
     private long _lastFrameTicks;
@@ -3697,10 +3739,16 @@ internal sealed partial class OverlayForm : Form
     /// <summary>Render decision kept pure so tests can assert that a static overlay (including a
     /// configured full-rate app with no new frame) does not redraw.</summary>
     internal static bool ShouldRenderFrame(bool captureChanged, bool renderDirty, bool animating,
-        double sinceRenderMs) =>
-        captureChanged || renderDirty || animating || sinceRenderMs >= 250.0;
+        double sinceRenderMs, double idleIntervalMs = 250.0) =>
+        captureChanged || renderDirty || animating || sinceRenderMs >= idleIntervalMs;
 
     internal static double IdleFrameIntervalMs(bool batterySaver) => batterySaver ? 100.0 : 33.0;
+
+    /// <summary>Idle redraw cadence: 250 ms normally, but ~15 fps while the shader background's
+    /// slow drift is on screen. Battery saver and fullscreen games drop back to the 250 ms
+    /// fallback (the drift advances with the absolute clock, so it resumes in phase).</summary>
+    internal static double IdleRenderIntervalMs(bool shaderDriftActive, bool batterySaverOrFullscreen) =>
+        shaderDriftActive && !batterySaverOrFullscreen ? 66.0 : 250.0;
 
     private void OnIdle(object? sender, EventArgs e)
     {
@@ -3840,6 +3888,13 @@ internal sealed partial class OverlayForm : Form
         menu.Show(this, p);
     }
 
+    private static readonly bool DebugFrameDiag =
+        Environment.GetEnvironmentVariable("LMW_FRAME_DEBUG") == "1";
+    private long _diagFrames;
+    private long _diagRenders;
+    private long _diagBakes;
+    private long _diagLastMs;
+
     private void Frame()
     {
         if (!_open || _renderer == null) return;
@@ -3885,9 +3940,11 @@ internal sealed partial class OverlayForm : Form
             }
             // Fullscreen games/exclusives pause captures completely; battery saver only lowers
             // the live preview rate to 10 fps (it must not freeze previews on the last frame).
+            // With DWM thumbnails the captures only feed fallback previews/snapshots, so 5 fps
+            // is plenty — and they never force a redraw (see captureChanged below).
             bool capturesPaused = _pauseCapturesForFullscreen;
-            float captureFps = batterySaver ? 10f : 30f;
-            _captures?.SetCaptureFps(batterySaver ? 10 : 30);
+            float captureFps = batterySaver ? 10f : (_useDwmThumbnails ? 5f : 30f);
+            _captures?.SetCaptureFps(batterySaver ? 10 : (_useDwmThumbnails ? 5 : 30));
             bool captureChanged = false;
             if (_committing)
             {
@@ -3917,6 +3974,10 @@ internal sealed partial class OverlayForm : Form
                     captureChanged |= _captures?.Update() == true;
                 }
             }
+            // DWM thumbnails render the tile previews: new WGC frames only refresh the fallback
+            // bitmaps under skipped tiles/snapshots and must not drive continuous redraws (that
+            // kept the overlay presenting at 30-60 fps -> ~19% GPU at idle).
+            if (_useDwmThumbnails) captureChanged = false;
             _camera.Step(dt);
             StepTouchpad(dt);
             StepEdgePan(dt);
@@ -3950,10 +4011,29 @@ internal sealed partial class OverlayForm : Form
             // Render on demand: live preview changes and input/animations request frames, with
             // a 250 ms fallback so clocks/media/minor state still refresh. A static overlay
             // otherwise stops presenting entirely instead of redrawing 30 times a second.
+            // The shader background's slow drift keeps presenting at its own idle cadence.
             double sinceRenderMs = _lastRenderTicks == 0 ? double.MaxValue :
                 (_clock.ElapsedTicks - _lastRenderTicks) * 1000.0 / Stopwatch.Frequency;
+            double idleRenderMs = IdleRenderIntervalMs(
+                _renderer!.ShaderBackgroundActive, batterySaver || capturesPaused);
+            bool animatingNow = IsAnimatingOrInteracting();
             bool renderNow = ShouldRenderFrame(captureChanged, _renderDirty,
-                IsAnimatingOrInteracting(), sinceRenderMs);
+                animatingNow, sinceRenderMs, idleRenderMs);
+            if (DebugFrameDiag)
+            {
+                _diagFrames++;
+                long dms = Environment.TickCount64;
+                if (_diagLastMs != 0 && dms - _diagLastMs >= 2000)
+                {
+                    Core.Log.Write($"framedbg n={_diagFrames} ms={dms - _diagLastMs} capChg={captureChanged} dirty={_renderDirty} anim={animatingNow} comm={_committing} open={_opening} spawn={_spawnFade:0.##} tint={_tintFade:0.##} settle={_camera.IsSettling} tween={_camera.IsAnimating} hover={_renderer?.HasActiveAnimations} fullRate={_fullRateHwnds.Count} capPaused={capturesPaused} mouse={_mouseDown} draw={_draw.Active} idleMs={idleRenderMs} render={renderNow} rends={_diagRenders} bakes={_renderer.ShaderBakes - _diagBakes} chunks={_renderer.ShaderChunks} dwm={_dwmThumbs?.ActiveCount}/{_dwmThumbs?.RegisteredCount} tgt={_renderer.ThumbnailTargets.Count}");
+                    _diagFrames = 0;
+                    _diagRenders = 0;
+                    _diagBakes = _renderer.ShaderBakes;
+                    _diagLastMs = dms;
+                }
+                else if (_diagLastMs == 0) { _diagLastMs = dms; _diagBakes = _renderer.ShaderBakes; }
+                if (renderNow) _diagRenders++;
+            }
             if (!renderNow)
             {
                 if (finalizeCommit) FinalizeCommit();

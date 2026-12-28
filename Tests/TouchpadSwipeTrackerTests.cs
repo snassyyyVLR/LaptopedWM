@@ -104,6 +104,25 @@ public class TouchpadSwipeTrackerTests
     }
 
     [Fact]
+    public void FourFingerSwipeWorksWhenTheFourthFingerLandsAfterThree()
+    {
+        var tracker = new TouchpadSwipeTracker();
+        // Staggered placement: three fingers touch down first, then the fourth arrives before
+        // any real motion — the gesture must still be treated as a four-finger swipe.
+        Assert.Null(tracker.Frame(Three(0.5f, 0.4f), TouchpadAllow.All));
+        Assert.Null(tracker.Frame(new[] { (0.2f, 0.4f), (0.4f, 0.4f), (0.6f, 0.4f), (0.8f, 0.4f) }, TouchpadAllow.All));
+        TouchpadAction? swiped = null;
+        for (int i = 1; i <= 10 && swiped == null; i++)
+        {
+            float x = 0.5f - 0.03f * i;
+            swiped = tracker.Frame(
+                new[] { (x - 0.3f, 0.4f), (x - 0.1f, 0.4f), (x + 0.1f, 0.4f), (x + 0.3f, 0.4f) },
+                TouchpadAllow.All);
+        }
+        Assert.Equal(TouchpadAction.FourSwipeLeft, swiped);
+    }
+
+    [Fact]
     public void FourFingerSwipeDirectionsAndTap()
     {
         var left = new TouchpadSwipeTracker();

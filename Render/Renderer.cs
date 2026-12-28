@@ -584,12 +584,13 @@ internal sealed class Renderer : IDisposable
         // back to the regular solid/desktop wallpaper background.
         string shaderPalette = _shaderBgBroken ? "" : CanvasShaders.Resolve(_theme);
         bool shaderBg = shaderPalette.Length > 0;
+        double shaderNow = CanvasDrift.NowSeconds;
         if (shaderBg)
         {
             try
             {
                 _shaderBg ??= new CanvasShaderBackground(_d3dDevice, _d3dContext, _d2d);
-                shaderBg = _shaderBg.EnsureVisible(shaderPalette, camera);
+                shaderBg = _shaderBg.EnsureVisible(shaderPalette, camera, shaderNow);
             }
             catch (Exception ex)
             {
@@ -602,6 +603,7 @@ internal sealed class Renderer : IDisposable
                 Core.Log.Write("CanvasShaderBackground: disabled; using the regular background");
             }
         }
+        _shaderBgActive = shaderBg;
         if (!shaderBg && _theme.UseWallpaper && wallpaper != null) EnsureWallpaperCache(wallpaper);
         bool bgCached = !shaderBg && EnsureBackgroundCache(camera, wallpaper, commitFade, globalOpacity);
 
@@ -624,7 +626,7 @@ internal sealed class Renderer : IDisposable
 
                 if (shaderBg)
                 {
-                    _shaderBg!.Draw(camera, 1f);
+                    _shaderBg!.Draw(camera, 1f, shaderNow);
                     _d2d.Transform = Matrix3x2.Identity;
                 }
                 else if (_theme.UseWallpaper && wallpaper != null)
@@ -800,6 +802,7 @@ internal sealed class Renderer : IDisposable
         try { _shaderBg?.Dispose(); } catch { }
         _shaderBg = null;
         _shaderBgBroken = false;
+        _shaderBgActive = false;
 
         foreach (var g in _dotTileGeos.Values) SafeDispose(g);
         _dotTileGeos.Clear();
@@ -919,6 +922,13 @@ internal sealed class Renderer : IDisposable
     private bool _wpBlurBroken;
     private CanvasShaderBackground? _shaderBg;
     private bool _shaderBgBroken;
+    private bool _shaderBgActive;
+
+    /// <summary>True when the last rendered frame used the baked canvas-shader background (whose
+    /// slow drift needs periodic frames even while nothing else changes).</summary>
+    public bool ShaderBackgroundActive => _shaderBgActive;
+    public int ShaderChunks => _shaderBg?.ChunkCount ?? 0;
+    public long ShaderBakes => _shaderBg?.BakeCount ?? 0;
     private ID2D1Bitmap1? _wallpaperCache;
     private ID2D1Bitmap? _wallpaperCacheSource;
     private float _wallpaperCacheBlur = -1f;
@@ -1025,6 +1035,7 @@ internal sealed class Renderer : IDisposable
     public void OnOverlayHidden()
     {
         _shaderBg?.ReleaseChunks();
+        _shaderBgActive = false;
         SafeDispose(_wallpaperCache);
         _wallpaperCache = null;
         _wallpaperCacheSource = null;

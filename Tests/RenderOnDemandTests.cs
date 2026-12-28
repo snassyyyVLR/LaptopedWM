@@ -29,4 +29,14 @@ public class RenderOnDemandTests
         Assert.Equal(33.0, OverlayForm.IdleFrameIntervalMs(batterySaver: false));
         Assert.Equal(100.0, OverlayForm.IdleFrameIntervalMs(batterySaver: true));
     }
+
+    [Fact]
+    public void IdleRenderInterval_DriftsAt15FpsUnlessReduced()
+    {
+        Assert.Equal(66.0, OverlayForm.IdleRenderIntervalMs(shaderDriftActive: true, batterySaverOrFullscreen: false));
+        Assert.Equal(250.0, OverlayForm.IdleRenderIntervalMs(shaderDriftActive: false, batterySaverOrFullscreen: false));
+        Assert.Equal(250.0, OverlayForm.IdleRenderIntervalMs(shaderDriftActive: true, batterySaverOrFullscreen: true));
+        Assert.True(OverlayForm.ShouldRenderFrame(false, false, false, sinceRenderMs: 66.0, idleIntervalMs: 66.0));
+        Assert.False(OverlayForm.ShouldRenderFrame(false, false, false, sinceRenderMs: 65.9, idleIntervalMs: 66.0));
+    }
 }

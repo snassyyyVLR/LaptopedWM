@@ -245,8 +245,8 @@ internal sealed class SettingsForm : Form, IMessageFilter
         Slider("Adaptive pan threshold (ms)", 100, 600, () => _theme.AdaptivePanMs, v => _theme.AdaptivePanMs = v, ref y);
         Slider("Trackpad pan speed", 50, 200, () => _theme.TrackpadPanSpeed, v => _theme.TrackpadPanSpeed = v, ref y);
         Slider("Trackpad zoom speed", 50, 200, () => _theme.TrackpadZoomSpeed, v => _theme.TrackpadZoomSpeed = v, ref y);
-        Toggle("3-finger swipe: overview", () => _theme.GestureThreeFingerSwipes, v => _theme.GestureThreeFingerSwipes = v, ref y);
-        Toggle("4-finger swipe: overview/home", () => _theme.GestureFourFingerSwipes, v => _theme.GestureFourFingerSwipes = v, ref y);
+        Toggle("3-finger drag: pan canvas", () => _theme.GestureThreeFingerSwipes, v => _theme.GestureThreeFingerSwipes = v, ref y);
+        Toggle("4-finger swipe: switch window", () => _theme.GestureFourFingerSwipes, v => _theme.GestureFourFingerSwipes = v, ref y);
         Toggle("4-finger pinch: overview/home", () => _theme.GestureFourFingerPinch, v => _theme.GestureFourFingerPinch = v, ref y);
         Toggle("4-finger tap: overview", () => _theme.GestureFourFingerTap, v => _theme.GestureFourFingerTap = v, ref y);
         Toggle("3-finger tap: center window", () => _theme.GestureThreeFingerTap, v => _theme.GestureThreeFingerTap = v, ref y);

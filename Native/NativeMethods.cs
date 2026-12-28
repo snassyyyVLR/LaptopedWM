@@ -38,6 +38,9 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     public static extern IntPtr GetParent(IntPtr hWnd);
 
+    [DllImport("user32.dll", ExactSpelling = true)]
+    public static extern IntPtr WindowFromPoint(POINT point);
+
     public const uint GA_ROOT = 2;
     public const uint GA_ROOTOWNER = 3;
 

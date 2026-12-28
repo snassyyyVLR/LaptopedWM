@@ -16,10 +16,87 @@ namespace LaptopedWM;
 internal sealed partial class OverlayForm
 {
     private IntPtr _promotedHwnd;
-    private bool _promotedWasTopMost;
     private bool _promotedKeepOnHide;
     private NativeMethods.WINDOWPLACEMENT _promotedPlacement;
     private bool _hasPromotedPlacement;
+    // Windows we made topmost ourselves (promoted window, raised dialogs, drag-drop target).
+    // Persisted so a crash/kill cannot leave app windows permanently topmost ("stacked" above
+    // the canvas and each other); startup clears the flagged windows and drops the file.
+    private readonly HashSet<IntPtr> _weMadeTopMost = new();
+    private static string TopmostOwnedPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LaptopedWM", "topmost-owned.txt");
+
+    private void LoadOwnedTopMostAndRecover()
+    {
+        try
+        {
+            if (!File.Exists(TopmostOwnedPath)) return;
+            foreach (string line in File.ReadAllLines(TopmostOwnedPath))
+            {
+                if (!long.TryParse(line.Trim(), System.Globalization.NumberStyles.HexNumber,
+                        System.Globalization.CultureInfo.InvariantCulture, out long raw) || raw == 0) continue;
+                IntPtr h = new IntPtr(raw);
+                if (!NativeMethods.IsWindow(h)) continue;
+                long ex = NativeMethods.GetWindowLongPtr(h, NativeMethods.GWL_EXSTYLE).ToInt64();
+                if ((ex & NativeMethods.WS_EX_TOPMOST) != 0)
+                    NativeMethods.SetWindowPos(h, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0,
+                        NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+            }
+            File.Delete(TopmostOwnedPath);
+        }
+        catch (Exception ex) { Log.Ex("TopmostRecovery", ex); }
+    }
+
+    private void SaveOwnedTopMost()
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(TopmostOwnedPath);
+            if (dir != null) Directory.CreateDirectory(dir);
+            if (_weMadeTopMost.Count == 0)
+            {
+                if (File.Exists(TopmostOwnedPath)) File.Delete(TopmostOwnedPath);
+                return;
+            }
+            var lines = new List<string>(_weMadeTopMost.Count);
+            foreach (IntPtr h in _weMadeTopMost) lines.Add(h.ToInt64().ToString("X"));
+            File.WriteAllLines(TopmostOwnedPath, lines);
+        }
+        catch { }
+    }
+
+    /// <summary>Raises a window above the always-open canvas, remembering that we did so (only
+    /// when it was not already topmost — a user's own always-on-top window stays theirs).</summary>
+    private bool RaiseTopMost(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd)) return false;
+        try
+        {
+            long ex = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE).ToInt64();
+            if ((ex & NativeMethods.WS_EX_TOPMOST) != 0) return false; // already topmost: not ours
+            bool added = _weMadeTopMost.Add(hwnd);
+            if (added) SaveOwnedTopMost();
+            NativeMethods.SetWindowPos(hwnd, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>Removes the topmost flag only if we were the ones who set it.</summary>
+    private void DropTopMost(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        if (!_weMadeTopMost.Remove(hwnd)) return;
+        SaveOwnedTopMost();
+        try
+        {
+            if (NativeMethods.IsWindow(hwnd))
+                NativeMethods.SetWindowPos(hwnd, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0,
+                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        }
+        catch { }
+    }
     // No global mouse hook here: a WH_MOUSE_LL hook installed by this UI thread is starved while
     // the render loop is busy/sleeping, which made the whole system cursor lag and stutter whenever
     // a promoted window was focused. Ctrl+wheel over the canvas (not over the promoted window)
@@ -54,7 +131,6 @@ internal sealed partial class OverlayForm
         UpdatePromotedKeyRouting();
         AlwaysOpenFollowForeground();
         PollDragDropTarget();
-        UpdateRawTouchpadPanMode();
         if (!_open || _items.Count == 0 || _committing)
         {
             if (!_committing) DemotePromotedWindow(restore: true);
@@ -224,8 +300,9 @@ internal sealed partial class OverlayForm
         WindowItem it = _items[fgIdx];
         if (_committing)
         {
-            // A focus-in-place / desktop-switch animation is already running for this window.
-            _selected = fgIdx;
+            // A focus-in-place animation owns the selection while it runs; any other commit
+            // (desktop switch) tracks the window that just became foreground.
+            if (!_commitKeepOpen) _selected = fgIdx;
             return;
         }
         if (it.Hwnd == _promotedHwnd && fgIdx == _selected) return; // already shown in place
@@ -264,32 +341,6 @@ internal sealed partial class OverlayForm
         UpdatePromotedKeyRouting();
     }
 
-    private void UpdateRawTouchpadPanMode()
-    {
-        if (_touchpadRaw == null) return;
-        bool active = false;
-        if (_open && _promotedHwnd != IntPtr.Zero && NativeMethods.IsWindow(_promotedHwnd))
-        {
-            IntPtr fg = NativeMethods.GetForegroundWindow();
-            IntPtr root = fg != IntPtr.Zero ? NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT) : IntPtr.Zero;
-            if (fg == _promotedHwnd || root == _promotedHwnd)
-            {
-                // Only when the focused window covers the visible canvas with no usable margin to
-                // start a pan gesture on the overlay itself.
-                if (NativeMethods.GetWindowRect(_promotedHwnd, out NativeMethods.RECT wr))
-                {
-                    Point origin = PointToScreen(Point.Empty);
-                    int l = wr.Left - origin.X, t = wr.Top - origin.Y;
-                    int r = wr.Right - origin.X, b = wr.Bottom - origin.Y;
-                    const int margin = 40;
-                    int w = Math.Max(1, ClientSize.Width), h = Math.Max(1, ClientSize.Height);
-                    active = l <= margin && t <= margin && r >= w - margin && b >= h - margin;
-                }
-            }
-        }
-        _touchpadRaw.TwoFingerPanActive = active;
-    }
-
     private IntPtr _dragDropTargetHwnd;
     private bool _fileDragActive;
     private long _dragPanLastTicks;
@@ -317,7 +368,25 @@ internal sealed partial class OverlayForm
         if (!sourceActive) { _dragPanLastTicks = 0; ClearDragDropTarget(); return; }
 
         Point screen = Cursor.Position;
-        // Edge-pan the canvas while dragging a file, like a window/tile drag does.
+        // Once a target is raised, keep it while the pointer is anywhere over its window so a
+        // drop on any part of it (not just the small canvas tile) lands there.
+        if (_dragDropTargetHwnd != IntPtr.Zero &&
+            NativeMethods.GetWindowRect(_dragDropTargetHwnd, out NativeMethods.RECT tgtRect) &&
+            screen.X >= tgtRect.Left && screen.X < tgtRect.Right &&
+            screen.Y >= tgtRect.Top && screen.Y < tgtRect.Bottom)
+            return;
+        // Holding the mouse button inside the source window (selecting text, dragging inside an
+        // app, ...) is not a file drag: never edge-pan the canvas from there.
+        if (NativeMethods.GetWindowRect(_promotedHwnd, out NativeMethods.RECT srcRect) &&
+            screen.X >= srcRect.Left && screen.X < srcRect.Right &&
+            screen.Y >= srcRect.Top && screen.Y < srcRect.Bottom)
+        {
+            _dragPanLastTicks = 0;
+            ClearDragDropTarget(); // still dragging inside the source window
+            return;
+        }
+        // Edge-pan the canvas once the drag has left the source window and reaches the screen
+        // edge, so a file can be carried across to a tile that is off-screen.
         Point client = PointToClient(screen);
         Vector2 vel = EdgePanMath.ScreenVelocity(new Vector2(client.X, client.Y),
             new Vector2(Math.Max(1, ClientSize.Width), Math.Max(1, ClientSize.Height)),
@@ -329,20 +398,6 @@ internal sealed partial class OverlayForm
         {
             _camera.PanImmediate(vel * (float)dt);
             _renderDirty = true;
-        }
-        // Once a target is raised, keep it while the pointer is anywhere over its window so a
-        // drop on any part of it (not just the small canvas tile) lands there.
-        if (_dragDropTargetHwnd != IntPtr.Zero &&
-            NativeMethods.GetWindowRect(_dragDropTargetHwnd, out NativeMethods.RECT tgtRect) &&
-            screen.X >= tgtRect.Left && screen.X < tgtRect.Right &&
-            screen.Y >= tgtRect.Top && screen.Y < tgtRect.Bottom)
-            return;
-        if (NativeMethods.GetWindowRect(_promotedHwnd, out NativeMethods.RECT srcRect) &&
-            screen.X >= srcRect.Left && screen.X < srcRect.Right &&
-            screen.Y >= srcRect.Top && screen.Y < srcRect.Bottom)
-        {
-            ClearDragDropTarget(); // still dragging inside the source window
-            return;
         }
         Point client2 = PointToClient(screen);
         int idx = HitTest(client2);
@@ -359,10 +414,7 @@ internal sealed partial class OverlayForm
         if (want == IntPtr.Zero) return;
         try
         {
-            long ex = NativeMethods.GetWindowLongPtr(want, NativeMethods.GWL_EXSTYLE).ToInt64();
-            if ((ex & NativeMethods.WS_EX_TOPMOST) != 0) return;
-            NativeMethods.SetWindowPos(want, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
-                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+            if (!RaiseTopMost(want)) return;
             _dragDropTargetHwnd = want;
             Log.Write($"drag-drop-target: hwnd=0x{want:X}");
         }
@@ -374,13 +426,7 @@ internal sealed partial class OverlayForm
         if (_dragDropTargetHwnd == IntPtr.Zero) return;
         IntPtr h = _dragDropTargetHwnd;
         _dragDropTargetHwnd = IntPtr.Zero;
-        try
-        {
-            if (NativeMethods.IsWindow(h))
-                NativeMethods.SetWindowPos(h, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0,
-                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
-        }
-        catch { }
+        DropTopMost(h);
     }
 
     private NativeMethods.RECT _lastPromotedFrameRect;
@@ -454,10 +500,7 @@ internal sealed partial class OverlayForm
         ClearCanvasRaised();
         try
         {
-            long ex = NativeMethods.GetWindowLongPtr(root, NativeMethods.GWL_EXSTYLE).ToInt64();
-            if ((ex & NativeMethods.WS_EX_TOPMOST) != 0) return; // already above us
-            NativeMethods.SetWindowPos(root, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
-                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+            if (!RaiseTopMost(root)) return;
             _canvasRaisedHwnd = root;
         }
         catch { }
@@ -468,13 +511,7 @@ internal sealed partial class OverlayForm
         if (_canvasRaisedHwnd == IntPtr.Zero) return;
         IntPtr h = _canvasRaisedHwnd;
         _canvasRaisedHwnd = IntPtr.Zero;
-        try
-        {
-            if (NativeMethods.IsWindow(h))
-                NativeMethods.SetWindowPos(h, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0,
-                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
-        }
-        catch { }
+        DropTopMost(h);
     }
 
     private bool IsPromotable(WindowItem it, bool allowPromotedMaximized = false)
@@ -510,8 +547,7 @@ internal sealed partial class OverlayForm
             var wp = new NativeMethods.WINDOWPLACEMENT { length = Marshal.SizeOf<NativeMethods.WINDOWPLACEMENT>() };
             _hasPromotedPlacement = NativeMethods.GetWindowPlacement(hwnd, ref wp);
             _promotedPlacement = wp;
-            long ex = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE).ToInt64();
-            _promotedWasTopMost = (ex & NativeMethods.WS_EX_TOPMOST) != 0;
+            if (hwnd != _promotedHwnd) RaiseTopMost(hwnd);
 
             if (NativeMethods.IsZoomed(hwnd))
                 NativeMethods.ShowWindow(hwnd, NativeMethods.SW_RESTORE);
@@ -601,15 +637,12 @@ internal sealed partial class OverlayForm
                     nr.Bottom = nr.Top + cur.Height;
                     wp.rcNormalPosition = nr;
                 }
-                if (!_promotedWasTopMost)
-                    NativeMethods.SetWindowPos(hwnd, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0,
-                        NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+                DropTopMost(hwnd);
                 NativeMethods.SetWindowPlacement(hwnd, ref wp);
             }
-            else if (!_promotedWasTopMost)
+            else
             {
-                NativeMethods.SetWindowPos(hwnd, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0,
-                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+                DropTopMost(hwnd);
             }
         }
         catch (Exception ex) { Log.Ex("DemotePromotedWindow", ex); }

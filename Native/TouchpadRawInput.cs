@@ -13,7 +13,8 @@ namespace LaptopedWM.Native;
 /// reports to a window registered with <c>RIDEV_INPUTSINK</c>, so this class reassembles contact
 /// frames, feeds <see cref="TouchpadSwipeTracker"/>, and raises events for the host app to drive
 /// LaptopedWM's overlay (and dismiss Explorer's switcher itself). It never blocks or consumes input:
-/// Windows runs its own gesture as before.
+/// Windows runs its own gesture as before. Contact centroids are also streamed as pan deltas:
+/// two fingers while the host allows it (pointer on the canvas), three fingers always (free pan).
 ///
 /// Threading: the hidden window is created and raw input registered on the thread that constructs
 /// this object (the UI thread, which runs the message loop). <c>WM_INPUT</c> is delivered to the
@@ -99,30 +100,23 @@ internal sealed unsafe class TouchpadRawInput : IDisposable
     /// <summary>True once at least one touchpad device's HID capabilities were read.</summary>
     public bool DeviceSeen => _deviceSeen;
 
-    /// <summary>First sideways threshold crossed: open the app switcher. <c>back</c> true = previous window.</summary>
-    public event Action<bool>? SwitchApps;
-    /// <summary>Two-finger pan (centroid delta in normalized touchpad units) while
-    /// <see cref="TwoFingerPanActive"/> is set — used to pan the canvas when a focused window
-    /// covers the whole screen and no canvas dock is exposed.</summary>
+    /// <summary>Two-finger pan (centroid delta in normalized touchpad units) while the host
+    /// allows it (<see cref="TwoFingerPanAllowed"/>): only when the pointer is over the canvas;
+    /// over a real app window the app keeps the two-finger scroll.</summary>
     public event Action<float, float>? TwoFingerPan;
-    public bool TwoFingerPanActive { get; set; }
+    /// <summary>Host gate for two-finger panning (called on the UI thread per frame).</summary>
+    public Func<bool>? TwoFingerPanAllowed { get; set; }
     private bool _panPrevValid;
     private float _panPrevCx, _panPrevCy;
 
-    /// <summary>Further sideways step while switching. <c>back</c> true = previous window.</summary>
-    public event Action<bool>? Step;
-
-    /// <summary>All fingers lifted while switching: switch to the selected window.</summary>
-    public event Action? Commit;
-
-    /// <summary>A fourth finger appeared while switching: close the switcher without switching.</summary>
-    public event Action? Cancel;
-
-    /// <summary>Three-finger swipe up (only when the desktop gesture is allowed by Windows' setting).</summary>
-    public event Action? SwipeUp;
-
-    /// <summary>Three-finger swipe down (only when the desktop gesture is allowed by Windows' setting).</summary>
-    public event Action? SwipeDown;
+    /// <summary>Three-finger free pan (centroid delta in normalized touchpad units): pans the
+    /// canvas in any direction, anywhere, including over a focused app window.</summary>
+    public event Action<float, float>? ThreeFingerPan;
+    private bool _threePrevValid;
+    private float _threePrevCx, _threePrevCy;
+    // A gesture that ever had 4+ fingers is a four-finger gesture: its lift (3/2/1 contacts on
+    // the way to 0) must not be mistaken for a three-finger pan.
+    private bool _threePanBlocked;
 
     /// <summary>Four-finger swipe completed while the overlay is closed (direction in physical finger direction).</summary>
     public event Action<NavKey>? FourSwipe;
@@ -389,22 +383,7 @@ internal sealed unsafe class TouchpadRawInput : IDisposable
             for (int f = 0; f < _frames.Count; f++)
             {
                 List<(float X, float Y)> frame = _frames[f];
-                if (TwoFingerPanActive)
-                {
-                    if (frame.Count == 2)
-                    {
-                        float cx = (frame[0].X + frame[1].X) * 0.5f;
-                        float cy = (frame[0].Y + frame[1].Y) * 0.5f;
-                        if (_panPrevValid)
-                        {
-                            float pdx = cx - _panPrevCx, pdy = cy - _panPrevCy;
-                            if (pdx != 0f || pdy != 0f) TwoFingerPan?.Invoke(pdx, pdy);
-                        }
-                        _panPrevCx = cx; _panPrevCy = cy; _panPrevValid = true;
-                    }
-                    else _panPrevValid = false;
-                }
-                else _panPrevValid = false;
+                UpdatePanDeltas(frame);
                 TouchpadAction? action = _tracker.Frame(frame, allow);
                 if (action.HasValue) Dispatch(action.Value);
             }
@@ -413,6 +392,49 @@ internal sealed unsafe class TouchpadRawInput : IDisposable
         {
             Marshal.FreeHGlobal(buffer);
         }
+    }
+
+    /// <summary>Continuous pan deltas from touching contacts: two fingers only when the host
+    /// allows them (pointer on the canvas), three fingers always (free canvas pan).</summary>
+    private void UpdatePanDeltas(List<(float X, float Y)> frame)
+    {
+        int n = frame.Count;
+
+        if (n == 2 && TwoFingerPanAllowed?.Invoke() == true)
+        {
+            float cx = (frame[0].X + frame[1].X) * 0.5f;
+            float cy = (frame[0].Y + frame[1].Y) * 0.5f;
+            if (_panPrevValid)
+            {
+                float pdx = cx - _panPrevCx, pdy = cy - _panPrevCy;
+                if (pdx != 0f || pdy != 0f) TwoFingerPan?.Invoke(pdx, pdy);
+            }
+            _panPrevCx = cx; _panPrevCy = cy; _panPrevValid = true;
+        }
+        else _panPrevValid = false;
+
+        if (n == 0)
+        {
+            _threePanBlocked = false;
+            _threePrevValid = false;
+        }
+        else if (n > 3)
+        {
+            _threePanBlocked = true;
+            _threePrevValid = false;
+        }
+        else if (n == 3 && !_threePanBlocked)
+        {
+            float cx = (frame[0].X + frame[1].X + frame[2].X) / 3f;
+            float cy = (frame[0].Y + frame[1].Y + frame[2].Y) / 3f;
+            if (_threePrevValid)
+            {
+                float pdx = cx - _threePrevCx, pdy = cy - _threePrevCy;
+                if (pdx != 0f || pdy != 0f) ThreeFingerPan?.Invoke(pdx, pdy);
+            }
+            _threePrevCx = cx; _threePrevCy = cy; _threePrevValid = true;
+        }
+        else _threePrevValid = false;
     }
 
     private Pad? GetOrAddPad(IntPtr device)
@@ -659,12 +681,15 @@ internal sealed unsafe class TouchpadRawInput : IDisposable
 
         switch (action.Kind)
         {
-            case TouchpadActionKind.SwitchApps: SwitchApps?.Invoke(action.Back); break;
-            case TouchpadActionKind.Step: Step?.Invoke(action.Back); break;
-            case TouchpadActionKind.Commit: Commit?.Invoke(); break;
-            case TouchpadActionKind.Cancel: Cancel?.Invoke(); break;
-            case TouchpadActionKind.SwipeUp: SwipeUp?.Invoke(); break;
-            case TouchpadActionKind.SwipeDown: SwipeDown?.Invoke(); break;
+            // Three-finger gestures are free canvas panning now (UpdatePanDeltas); the old
+            // three-finger swipe actions (switch apps / overview / show desktop) are not raised.
+            case TouchpadActionKind.SwitchApps:
+            case TouchpadActionKind.Step:
+            case TouchpadActionKind.Commit:
+            case TouchpadActionKind.Cancel:
+            case TouchpadActionKind.SwipeUp:
+            case TouchpadActionKind.SwipeDown:
+                break;
             case TouchpadActionKind.FourSwipeUp: FourSwipe?.Invoke(NavKey.Up); break;
             case TouchpadActionKind.FourSwipeDown: FourSwipe?.Invoke(NavKey.Down); break;
             case TouchpadActionKind.FourSwipeLeft: FourSwipe?.Invoke(NavKey.Left); break;
