@@ -53,6 +53,7 @@ internal sealed partial class OverlayForm
     {
         UpdatePromotedKeyRouting();
         AlwaysOpenFollowForeground();
+        PollDragDropTarget();
         UpdateRawTouchpadPanMode();
         if (!_open || _items.Count == 0 || _committing)
         {
@@ -286,6 +287,76 @@ internal sealed partial class OverlayForm
         _touchpadRaw.TwoFingerPanActive = active;
     }
 
+    private IntPtr _dragDropTargetHwnd;
+
+    /// <summary>
+    /// File/folder drag-and-drop between windows: while a drag starts in the focused real window
+    /// and the pointer moves over another window's canvas tile, that window is lifted above the
+    /// always-open canvas so it becomes the drop target under the cursor. Released (topmost flag
+    /// removed) as soon as the drag ends or the pointer moves off the tile.
+    /// </summary>
+    private void PollDragDropTarget()
+    {
+        if (!_open || _promotedHwnd == IntPtr.Zero || _exitRequested != 0)
+        {
+            ClearDragDropTarget();
+            return;
+        }
+        bool leftDown = (NativeMethods.GetAsyncKeyState(0x01) & 0x8000) != 0;
+        IntPtr fg = NativeMethods.GetForegroundWindow();
+        IntPtr fgRoot = fg != IntPtr.Zero ? NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT) : IntPtr.Zero;
+        if (fgRoot == IntPtr.Zero) fgRoot = fg;
+        bool sourceActive = leftDown && (fg == _promotedHwnd || fgRoot == _promotedHwnd ||
+            (fg != IntPtr.Zero && WindowScanner.ProcessIdOf(fg) == WindowScanner.ProcessIdOf(_promotedHwnd)));
+        if (!sourceActive) { ClearDragDropTarget(); return; }
+
+        Point screen = Cursor.Position;
+        if (NativeMethods.GetWindowRect(_promotedHwnd, out NativeMethods.RECT srcRect) &&
+            screen.X >= srcRect.Left && screen.X < srcRect.Right &&
+            screen.Y >= srcRect.Top && screen.Y < srcRect.Bottom)
+        {
+            ClearDragDropTarget(); // still dragging inside the source window
+            return;
+        }
+        Point client = PointToClient(screen);
+        int idx = HitTest(client);
+        IntPtr want = IntPtr.Zero;
+        if (idx >= 0 && idx < _items.Count)
+        {
+            WindowItem it = _items[idx];
+            if (!it.IsOtherDesktop && !it.IsMinimized && it.Hwnd != IntPtr.Zero && it.Hwnd != _promotedHwnd &&
+                NativeMethods.IsWindow(it.Hwnd) && NativeMethods.IsWindowVisible(it.Hwnd))
+                want = it.Hwnd;
+        }
+        if (want == _dragDropTargetHwnd) return;
+        ClearDragDropTarget();
+        if (want == IntPtr.Zero) return;
+        try
+        {
+            long ex = NativeMethods.GetWindowLongPtr(want, NativeMethods.GWL_EXSTYLE).ToInt64();
+            if ((ex & NativeMethods.WS_EX_TOPMOST) != 0) return;
+            NativeMethods.SetWindowPos(want, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+            _dragDropTargetHwnd = want;
+            Log.Write($"drag-drop-target: hwnd=0x{want:X}");
+        }
+        catch { }
+    }
+
+    private void ClearDragDropTarget()
+    {
+        if (_dragDropTargetHwnd == IntPtr.Zero) return;
+        IntPtr h = _dragDropTargetHwnd;
+        _dragDropTargetHwnd = IntPtr.Zero;
+        try
+        {
+            if (NativeMethods.IsWindow(h))
+                NativeMethods.SetWindowPos(h, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0,
+                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        }
+        catch { }
+    }
+
     private void EnsureForegroundWindowAboveCanvas(IntPtr root)
     {
         if (root == IntPtr.Zero || root == Handle) { ClearCanvasRaised(); return; }
@@ -423,6 +494,7 @@ internal sealed partial class OverlayForm
         IntPtr hwnd = _promotedHwnd;
         if (hwnd == IntPtr.Zero) return;
         _promotedHwnd = IntPtr.Zero;
+        ClearDragDropTarget();
         if (_hook != null) _hook.NavKeysPassThrough = false;
         Log.Write($"demote: hwnd=0x{hwnd:X} restore={restore}");
         try
