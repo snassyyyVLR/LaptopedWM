@@ -31,6 +31,9 @@ internal sealed class CanvasShaderBackground : IDisposable
     private const int TexSize = ChunkSize + Pad * 2;
     private const int MaxChunks = 48; // 48 MB of 512x512-equivalent BGRA textures at most
     private const int MaxLod = 6;
+    // Negative LODs bake supersampled chunks (2^k texels per canvas px) so the shader stays
+    // sharp when the canvas is zoomed in past 100%.
+    private const int MinLod = -3;
 
     private readonly ID3D11Device _device;
     private readonly ID3D11DeviceContext _ctx;
@@ -86,8 +89,8 @@ internal sealed class CanvasShaderBackground : IDisposable
         if (ps == null) return false;
 
         float zoom = MathF.Max(0.02f, camera.Zoom);
-        int lod = Math.Clamp((int)MathF.Round(-MathF.Log2(zoom)), 0, MaxLod);
-        float worldChunk = ChunkSize * (1 << lod);
+        int lod = Math.Clamp((int)MathF.Round(-MathF.Log2(zoom)), MinLod, MaxLod);
+        float worldChunk = ChunkSize * MathF.Pow(2f, lod);
 
         Vector2 a = camera.ScreenToWorld(Vector2.Zero);
         Vector2 b = camera.ScreenToWorld(camera.Viewport);
