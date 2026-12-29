@@ -845,15 +845,17 @@ internal sealed partial class OverlayForm : Form
         }
 
         _items = UngroupWindows(raw);
-        // Migrate positions saved by older versions (keyed by bare AppKey) into per-desktop keys.
+        // A window whose HWND is new (app restarted) inherits the position its desktop+app
+        // predecessor had; older versions only stored per-HWND or bare AppKey keys.
         foreach (var it in _items)
             if (!SavedPositions.ContainsKey(it.LayoutKey))
             {
-                string legacyDesk = it.DesktopId.HasValue ? $"{it.DesktopId.Value:N}|{it.AppKey}" : "";
-                if (legacyDesk.Length > 0 && SavedPositions.TryGetValue(legacyDesk, out Vector2 ld)) SavedPositions[it.LayoutKey] = ld;
+                if (SavedPositions.TryGetValue(it.StableKey, out Vector2 stable)) SavedPositions[it.LayoutKey] = stable;
                 else if (SavedPositions.TryGetValue(it.AppKey, out Vector2 legacy)) SavedPositions[it.LayoutKey] = legacy;
             }
         LayoutManager.Arrange(_items, SavedPositions, PinBoxes(null));
+        foreach (var it in _items)
+            if (!it.IsOtherDesktop) SavedPositions[it.StableKey] = it.WorldPos;
 
         var scanRank = new Dictionary<IntPtr, int>(raw.Count);
         for (int i = 0; i < raw.Count; i++) scanRank[raw[i].Hwnd] = i;
@@ -1003,6 +1005,7 @@ internal sealed partial class OverlayForm : Form
         {
             if (it.IsOtherDesktop) continue;
             SavedPositions.Remove(it.LayoutKey);
+            SavedPositions.Remove(it.StableKey);
             if (it.LayoutKey != it.AppKey) SavedPositions.Remove(it.AppKey);
         }
         BuildItems();
@@ -2111,6 +2114,30 @@ internal sealed partial class OverlayForm : Form
             _camera.FitAll(_items, animate: true);
     }
 
+    private string _lastDesktopKey = "";
+
+    /// <summary>The virtual desktop changed without the WM switching it (LaptopedUI workspace
+    /// gesture, Win+Ctrl+arrow, task view): the canvas still showed its old camera position and
+    /// only happened to show whichever new-desktop tiles fell inside that view, so the other
+    /// windows looked like they had disappeared from the menu. Rebuild the tiles and refit the
+    /// camera to show all of them.</summary>
+    private void CheckDesktopChange()
+    {
+        string dk = CurrentDesktopKey();
+        if (dk.Length == 0) return;
+        if (_lastDesktopKey.Length == 0) { _lastDesktopKey = dk; return; }
+        if (dk == _lastDesktopKey) return;
+        if (_committing || _mouseDown || _tileDrag >= 0 || _tileResize >= 0) return;
+        _lastDesktopKey = dk;
+        Log.Write($"desktop-change: external switch to {dk}");
+        RefreshVisiblePins();
+        RefreshVisibleStandIns();
+        RefreshVisibleWidgets();
+        RefreshItems();
+        if (_items.Count > 0) _camera.FitAll(_items, animate: true);
+        _renderDirty = true;
+    }
+
     private bool _inventoryReady;
 
     private void RescanIfChanged()
@@ -2664,6 +2691,7 @@ internal sealed partial class OverlayForm : Form
                     }
                 }
                 ActivateVerified(hwnd);
+                _lastDesktopKey = CurrentDesktopKey();
                 ClearHoverState();
                 UpdatePromotedKeyRouting();
                 Log.Write($"focus-in-place: hwnd=0x{hwnd:X}");
@@ -2672,7 +2700,7 @@ internal sealed partial class OverlayForm : Form
             return;
         }
 
-        if (hwnd != IntPtr.Zero) { BumpMru(hwnd); ActivateVerified(hwnd); }
+        if (hwnd != IntPtr.Zero) { BumpMru(hwnd); ActivateVerified(hwnd); _lastDesktopKey = CurrentDesktopKey(); }
         _controlActivatedHwnd = hwnd;
         // Switching desktop re-inventories the new desktop's windows and re-zooms the canvas to
         // fit them instead of keeping the previous desktop's camera position/zoom.
@@ -3550,6 +3578,7 @@ internal sealed partial class OverlayForm : Form
     {
         if (it.IsOtherDesktop) return; // shelf positions are derived, never persisted
         SavedPositions[it.LayoutKey] = it.Sliding ? it.SlideTarget : it.WorldPos;
+        SavedPositions[it.StableKey] = SavedPositions[it.LayoutKey];
     }
 
     private void UpdateSnapTarget()
@@ -4043,7 +4072,11 @@ internal sealed partial class OverlayForm : Form
             _rescanT = 0f;
             // Shell bars/docks and work-area insets can change while the canvas stays open (a
             // fullscreen app hides the top bar and its reservation, then it returns).
-            if (_open) { try { ApplySafeArea(); } catch (Exception ex) { Core.Log.Ex("SafeArea", ex); } }
+            if (_open)
+            {
+                try { ApplySafeArea(); } catch (Exception ex) { Core.Log.Ex("SafeArea", ex); }
+                try { CheckDesktopChange(); } catch (Exception ex) { Core.Log.Ex("DesktopChange", ex); }
+            }
             try { RescanIfChanged(); } catch (Exception ex) { Core.Log.Ex("Rescan", ex); }
         }
         try { PollStandIns(); } catch (Exception ex) { Core.Log.Ex("StandIns", ex); }

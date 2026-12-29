@@ -186,6 +186,8 @@ internal sealed partial class OverlayForm
                 }
             case "list-windows":
                 return new JsonObject { ["windows"] = BuildWindowsJson(WindowScanner.Scan(Handle)) };
+            case "dump-state":
+                return BuildStateDump();
             case "set-dock-rect":
                 ApplyDockRectReport(req);
                 return null;
@@ -219,6 +221,49 @@ internal sealed partial class OverlayForm
             default:
                 throw new InvalidOperationException($"unknown command '{cmd}'");
         }
+    }
+
+    /// <summary>Diagnostic snapshot of the canvas: tile list with world rects/flags, camera,
+    /// safe area and DWM thumbnail counts. Used by scripts/tests to inspect the live state.</summary>
+    private JsonObject BuildStateDump()
+    {
+        var items = new JsonArray();
+        foreach (WindowItem it in _items)
+        {
+            var o = new JsonObject
+            {
+                ["hwnd"] = (long)it.Hwnd,
+                ["title"] = it.Title,
+                ["app"] = it.AppKey,
+                ["x"] = it.WorldPos.X,
+                ["y"] = it.WorldPos.Y,
+                ["w"] = it.WorldSize.X,
+                ["h"] = it.WorldSize.Y,
+                ["minimized"] = it.IsMinimized,
+                ["other"] = it.IsOtherDesktop,
+            };
+            if (it.DesktopId.HasValue) o["desktop"] = it.DesktopId.Value.ToString("N");
+            if (!string.IsNullOrEmpty(it.DesktopLabel)) o["label"] = it.DesktopLabel;
+            items.Add(o);
+        }
+        var cam = new JsonObject
+        {
+            ["x"] = _camera.Center.X, ["y"] = _camera.Center.Y, ["zoom"] = _camera.Zoom,
+            ["tx"] = _camera.TargetCenter.X, ["ty"] = _camera.TargetCenter.Y, ["tz"] = _camera.TargetZoom,
+            ["settling"] = _camera.IsSettling,
+        };
+        return new JsonObject
+        {
+            ["camera"] = cam,
+            ["selected"] = _selected,
+            ["promoted"] = _promotedHwnd == IntPtr.Zero ? "" : "0x" + _promotedHwnd.ToInt64().ToString("X"),
+            ["dwmActive"] = _dwmThumbs?.ActiveCount ?? -1,
+            ["dwmRegistered"] = _dwmThumbs?.RegisteredCount ?? -1,
+            ["targets"] = _renderer?.ThumbnailTargets.Count ?? -1,
+            ["safeTop"] = _safeTopPx,
+            ["safeBottom"] = _safeBottomPx,
+            ["items"] = items,
+        };
     }
 
     private JsonObject BuildControlStatus()

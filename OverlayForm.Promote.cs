@@ -208,6 +208,7 @@ internal sealed partial class OverlayForm
                 }
             }
             catch (Exception ex) { Log.Ex("FocusTileInPlace.DesktopSwitch", ex); }
+            _lastDesktopKey = CurrentDesktopKey(); // our own switch: don't let the watcher refit
             RefreshItems();
             int ni = _items.FindIndex(i => !i.IsOtherDesktop && i.Hwnd == targetHwnd);
             if (ni < 0)

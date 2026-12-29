@@ -74,8 +74,14 @@ internal static class WindowScanner
             // Only current-desktop windows take part in the canvas layout/collision. Windows on
             // other virtual desktops are listed separately (ScanOtherDesktops) as shelf previews;
             // letting one slip in here used to push new windows far apart.
+            // IsWindowOnCurrentVirtualDesktop is authoritative (also true for windows pinned to
+            // all desktops); the registry CurrentVirtualDesktop can lag behind shell-initiated
+            // desktop switches, so only fall back to it when the COM query has no answer.
+            bool? onCurrentDesktop = VirtualDesktop.IsWindowOnCurrentDesktop(hWnd);
             Guid? winDesktop = VirtualDesktop.GetWindowDesktopId(hWnd);
-            if (currentDesktop.HasValue && winDesktop.HasValue && winDesktop.Value != currentDesktop.Value)
+            if (onCurrentDesktop == false) return true;
+            if (onCurrentDesktop == null && currentDesktop.HasValue && winDesktop.HasValue &&
+                winDesktop.Value != currentDesktop.Value)
                 return true;
 
             bool minimized = IsIconic(hWnd);
@@ -124,7 +130,10 @@ internal static class WindowScanner
                 WorldPos = new Vector2(x, y),
                 WorldSize = size,
                 IsMinimized = minimized,
-                DesktopId = winDesktop ?? currentDesktop,
+                DesktopId = onCurrentDesktop == true && winDesktop.HasValue && currentDesktop.HasValue &&
+                            winDesktop.Value != currentDesktop.Value
+                    ? currentDesktop // pinned to all desktops: keep it on the desktop being shown
+                    : (winDesktop ?? currentDesktop),
             });
             return true;
         }, IntPtr.Zero);
@@ -357,7 +366,10 @@ internal static class WindowScanner
             bool? onCurrent = VirtualDesktop.IsWindowOnCurrentDesktop(hWnd);
             if (onCurrent == true) return true;
             Guid? desktop = VirtualDesktop.GetWindowDesktopId(hWnd);
-            if (!desktop.HasValue || (current.HasValue && desktop.Value == current.Value)) return true;
+            if (!desktop.HasValue) return true;
+            // IsWindowOnCurrentVirtualDesktop is authoritative; the registry CurrentVirtualDesktop
+            // can lag behind a switch, so only use it when the COM query has no answer.
+            if (onCurrent == null && current.HasValue && desktop.Value == current.Value) return true;
             if (onCurrent == null && !IsCloaked(hWnd)) return true;
 
             string cls = GetClass(hWnd);

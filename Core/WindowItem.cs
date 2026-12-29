@@ -27,6 +27,11 @@ internal sealed class WindowItem
     /// keep independent positions (legacy entries used the bare AppKey).</summary>
     public string LayoutKey => DesktopId.HasValue ? $"{DesktopId.Value:N}|{AppKey}|{Hwnd.ToInt64():X}" : $"{AppKey}|{Hwnd.ToInt64():X}";
 
+    /// <summary>Per desktop+app layout key without the HWND: a reopened window of the same app
+    /// on the same desktop inherits the position its previous window had instead of being placed
+    /// at a new free spot (which used to push the canvas layout further apart every restart).</summary>
+    public string StableKey => DesktopId.HasValue ? $"{DesktopId.Value:N}|{AppKey}" : AppKey;
+
     public int StackCount { get; set; } = 1;
 
     public List<IntPtr> StackHwnds { get; set; } = new();
