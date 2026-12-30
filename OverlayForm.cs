@@ -2687,11 +2687,12 @@ internal sealed partial class OverlayForm : Form
                     if (_promotedHwnd != hwnd)
                     {
                         if (_promotedHwnd != IntPtr.Zero) DemotePromotedWindow(restore: true);
-                        if (IsPromotable(it))
+                        if (IsPromotable(it, allowMaximized: true))
                         {
                             _promoteZoomBaseline = _camera.Zoom;
                             PromoteWindow(it, TileScreenCenter(it));
                         }
+                        else Log.Write($"focus-no-promote: hwnd=0x{hwnd:X}");
                     }
                 }
                 ActivateVerified(hwnd);
@@ -2711,6 +2712,7 @@ internal sealed partial class OverlayForm : Form
         try
         {
             RefreshItems();
+            Log.Write($"commit-refit: hwnd=0x{hwnd:X} items={_items.Count}");
             if (_items.Count > 0) _camera.FitAll(_items, animate: true);
             _promoteArmed = false;
         }
@@ -2920,11 +2922,13 @@ internal sealed partial class OverlayForm : Form
         if (top <= 0 && bottom <= 0)
         {
             NativeMethods.SetWindowRgn(Handle, IntPtr.Zero, true);
+            try { _dwmThumbs?.InvalidateProperties(); } catch { }
             return;
         }
         IntPtr rgn = NativeMethods.CreateRectRgn(0, top, w, h - bottom);
         if (rgn == IntPtr.Zero) return;
         if (NativeMethods.SetWindowRgn(Handle, rgn, true) == 0) NativeMethods.DeleteObject(rgn);
+        try { _dwmThumbs?.InvalidateProperties(); } catch { }
     }
 
     private static void ResumeWallpaperEngine(IntPtr weWindow)
@@ -3938,6 +3942,7 @@ internal sealed partial class OverlayForm : Form
             }
         }
         catch (Exception ex) { Log.Ex("FullscreenCapturePause", ex); }
+        try { _dwmThumbs?.InvalidateProperties(); } catch { }
     }
 
     private bool IsAnimatingOrInteracting() =>

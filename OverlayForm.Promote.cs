@@ -169,7 +169,7 @@ internal sealed partial class OverlayForm
         // Zoomed in beyond the opening zoom (so opening the canvas on a large window does not
         // promote by itself), at least PromoteZoomMin, and armed by a zoom-in action.
         float minZoom = MathF.Max(PromoteZoomMin, _promoteZoomBaseline * 1.06f);
-        if (!_promoteArmed || _camera.Zoom < minZoom || !IsPromotable(it)) return;
+        if (!_promoteArmed || _camera.Zoom < minZoom || !IsPromotable(it, allowMaximized: true)) return;
 
         var view = new Rectangle(0, 0, Math.Max(1, ClientSize.Width), Math.Max(1, ClientSize.Height));
         Vector2 c = TileScreenCenter(it);
@@ -211,18 +211,46 @@ internal sealed partial class OverlayForm
             _lastDesktopKey = CurrentDesktopKey(); // our own switch: don't let the watcher refit
             RefreshItems();
             int ni = _items.FindIndex(i => !i.IsOtherDesktop && i.Hwnd == targetHwnd);
+            // Right after a virtual-desktop switch the target window can still be DWM-cloaked
+            // for a few frames, so the fresh scan does not list it yet. Waiting for it keeps the
+            // click on the focus-in-place path (zoom + promote); falling through to the fallback
+            // below fitted the camera to the overview first and only then popped the window.
+            for (int attempt = 0; ni < 0 && attempt < 10; attempt++)
+            {
+                Thread.Sleep(40);
+                RefreshItems();
+                ni = _items.FindIndex(i => !i.IsOtherDesktop && i.Hwnd == targetHwnd);
+            }
             if (ni < 0)
             {
                 try { ActivateVerified(targetHwnd); } catch { }
-                if (_items.Count > 0) _camera.FitAll(_items, animate: true);
+                Log.Write($"focus-other-fallback: target=0x{targetHwnd:X}");
                 _renderDirty = true;
                 return;
             }
             FocusTileInPlace(ni);
             return;
         }
-        if (Drilled || it.IsOtherDesktop || it.IsMinimized || !IsPromotable(it) || _committing)
+        if (Drilled || it.IsOtherDesktop || it.IsMinimized || !IsPromotable(it, allowMaximized: true) || _committing)
         {
+            if (!Drilled && !it.IsOtherDesktop && !it.IsMinimized && !_committing &&
+                it.Hwnd != IntPtr.Zero && NativeMethods.IsWindow(it.Hwnd) &&
+                !IsPromotable(it, allowMaximized: true))
+            {
+                // A window that fills the monitor (fullscreen game, borderless app) cannot sit
+                // on its tile: bring it to the foreground above the canvas as it is, without
+                // zooming into its tile and unzooming to the overview again.
+                Log.Write($"focus-asis: hwnd=0x{it.Hwnd:X} max={NativeMethods.IsZoomed(it.Hwnd)}");
+                _selected = idx;
+                ClearHoverState();
+                ActivateVerified(it.Hwnd);
+                _lastDesktopKey = CurrentDesktopKey();
+                EnsureForegroundWindowAboveCanvas(it.Hwnd);
+                UpdatePromotedKeyRouting();
+                _renderDirty = true;
+                return;
+            }
+            Log.Write($"focus-fallback: hwnd=0x{it.Hwnd:X} drilled={Drilled} other={it.IsOtherDesktop} min={it.IsMinimized} promotable={IsPromotable(it, allowMaximized: true)} committing={_committing} max={NativeMethods.IsZoomed(it.Hwnd)}");
             BeginCommitCore(idx);
             return;
         }
@@ -297,32 +325,44 @@ internal sealed partial class OverlayForm
             EnsureForegroundWindowAboveCanvas(root);
             return;
         }
-        ClearCanvasRaised();
 
         WindowItem it = _items[fgIdx];
         if (_committing)
         {
+            ClearCanvasRaised();
             // A focus-in-place animation owns the selection while it runs; any other commit
             // (desktop switch) tracks the window that just became foreground.
             if (!_commitKeepOpen) _selected = fgIdx;
             return;
         }
-        if (it.Hwnd == _promotedHwnd && fgIdx == _selected) return; // already shown in place
-        if (_committing || Drilled || _opening || _camera.IsSettling || _mouseDown ||
+        if (it.Hwnd == _promotedHwnd && fgIdx == _selected) { ClearCanvasRaised(); return; } // already shown in place
+        if (Drilled || _opening || _camera.IsSettling || _mouseDown ||
             _tileDrag >= 0 || _tileResize >= 0 || _draw.Active || _editingPin != null ||
             _settings != null || _showCheatsheet)
+        {
+            ClearCanvasRaised();
             return;
+        }
+        if (!IsPromotable(it))
+        {
+            // A fullscreen / monitor-covering window cannot be moved onto its tile; keep it above
+            // the canvas while it owns the foreground. Its topmost flag must NOT be dropped and
+            // re-applied every frame (that flipped the window and the canvas over each other).
+            if (_promotedHwnd != IntPtr.Zero && _promotedHwnd != it.Hwnd)
+                DemotePromotedWindow(restore: true);
+            _selected = fgIdx;
+            if (_canvasRaisedHwnd != it.Hwnd)
+            {
+                Log.Write($"follow-raise: hwnd=0x{it.Hwnd:X} max={NativeMethods.IsZoomed(it.Hwnd)}");
+                EnsureForegroundWindowAboveCanvas(it.Hwnd);
+                _renderDirty = true;
+            }
+            return;
+        }
+        ClearCanvasRaised();
         if (_promotedHwnd != IntPtr.Zero && _promotedHwnd != it.Hwnd)
             DemotePromotedWindow(restore: true);
         _selected = fgIdx;
-        if (!IsPromotable(it))
-        {
-            // A fullscreen app/game cannot be moved onto its tile; keep it above the canvas while
-            // it owns the foreground instead of leaving the canvas on top of it.
-            EnsureForegroundWindowAboveCanvas(it.Hwnd);
-            _renderDirty = true;
-            return;
-        }
         // Bring the tile the app switched to into the middle of the canvas and show the real
         // window over it (centred, zoomed to the window's native size like focus-in-place).
         float followZoom = _camera.Zoom;
@@ -509,7 +549,17 @@ internal sealed partial class OverlayForm
         ClearCanvasRaised();
         try
         {
-            if (!RaiseTopMost(root)) return;
+            if (!RaiseTopMost(root))
+            {
+                // Already topmost on its own (e.g. a fullscreen game): nothing to change, but
+                // remember it as the raised window so callers do not retry every frame.
+                if (NativeMethods.IsWindow(root))
+                {
+                    long ex = NativeMethods.GetWindowLongPtr(root, NativeMethods.GWL_EXSTYLE).ToInt64();
+                    if ((ex & NativeMethods.WS_EX_TOPMOST) != 0) _canvasRaisedHwnd = root;
+                }
+                return;
+            }
             _canvasRaisedHwnd = root;
         }
         catch { }
@@ -523,7 +573,7 @@ internal sealed partial class OverlayForm
         DropTopMost(h);
     }
 
-    private bool IsPromotable(WindowItem it, bool allowPromotedMaximized = false)
+    private bool IsPromotable(WindowItem it, bool allowPromotedMaximized = false, bool allowMaximized = false)
     {
         if (it.Hwnd == IntPtr.Zero || it.IsOtherDesktop || it.IsMinimized) return false;
         if (!NativeMethods.IsWindow(it.Hwnd)) return false;
@@ -538,13 +588,20 @@ internal sealed partial class OverlayForm
             if (!promotedFull)
             {
                 if (IsFullscreenWindow(it.Hwnd)) return false;
-                // Maximized and monitor-covering windows (borderless-fullscreen games, Minecraft's
-                // windowed 1904x1072, a maximized app that just left fullscreen) are not promoted
-                // onto a tile: promoting them un-maximizes/moves them to the tile centre and zooms
-                // the camera onto a screen-sized tile. They stay where they are and are simply
-                // raised above the canvas while focused.
-                if (NativeMethods.IsZoomed(it.Hwnd)) return false;
-                if (CoversMostOfMonitor(it.Hwnd)) return false;
+                // Borderless-fullscreen games and windows sized like the screen (e.g. Minecraft's
+                // windowed 1904x1072) are never tiles: promoting them moves a monitor-covering
+                // window to the tile centre and zooms the camera onto a screen-sized tile.
+                // A maximized window is only promoted on an explicit user action (clicking its
+                // tile, zooming into it); the automatic follow-foreground just raises it above
+                // the canvas as it is instead of un-maximizing and moving it.
+                if (NativeMethods.IsZoomed(it.Hwnd))
+                {
+                    if (!allowMaximized) return false;
+                }
+                else if (CoversMostOfMonitor(it.Hwnd))
+                {
+                    return false;
+                }
             }
         }
         catch { }

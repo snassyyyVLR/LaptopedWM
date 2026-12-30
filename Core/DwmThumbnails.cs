@@ -140,6 +140,16 @@ internal sealed class DwmThumbnailHost : IDisposable
         ActiveCount = 0;
     }
 
+    /// <summary>Forces every registered thumbnail to re-send its properties on the next Sync.
+    /// DWM can drop the composited copies (e.g. while a fullscreen app covered the screen or the
+    /// destination window's region changed), and the cached properties would otherwise look
+    /// unchanged and never be re-applied, leaving blank tiles.</summary>
+    public void InvalidateProperties()
+    {
+        foreach (Entry e in _entries.Values)
+            if (!e.Failed) e.Dest = Rectangle.Empty;
+    }
+
     private void RemoveEntry(IntPtr source, Entry e)
     {
         if (!e.Failed && e.Thumb != IntPtr.Zero)

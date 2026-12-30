@@ -186,6 +186,13 @@ internal sealed partial class OverlayForm
                 }
             case "list-windows":
                 return new JsonObject { ["windows"] = BuildWindowsJson(WindowScanner.Scan(Handle)) };
+            case "focus-tile":
+                {
+                    int idx = (int)JsonLong(req["index"]);
+                    if (idx < 0 || idx >= _items.Count) throw new InvalidOperationException("index out of range");
+                    FocusTileInPlace(idx);
+                    return new JsonObject { ["index"] = idx, ["hwnd"] = (long)_items[idx].Hwnd };
+                }
             case "dump-state":
                 return BuildStateDump();
             case "set-dock-rect":
