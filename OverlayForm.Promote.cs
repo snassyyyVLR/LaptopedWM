@@ -532,17 +532,44 @@ internal sealed partial class OverlayForm
         try
         {
             // A window that is already promoted stays promoted even when it covers the whole
-            // monitor (maximized, or simply sized like the screen): promoting it moves it to the
-            // tile centre, which can make it monitor-covering and used to demote it again right
-            // away (follow-foreground <-> demote loop on large windows).
+            // monitor (maximized, or a promoted app going fullscreen): it was placed over its
+            // tile on purpose and must not bounce between promoted and demoted.
             bool promotedFull = allowPromotedMaximized && it.Hwnd == _promotedHwnd;
-            if (IsFullscreenWindow(it.Hwnd) && !promotedFull) return false;
+            if (!promotedFull)
+            {
+                if (IsFullscreenWindow(it.Hwnd)) return false;
+                // Maximized and monitor-covering windows (borderless-fullscreen games, Minecraft's
+                // windowed 1904x1072, a maximized app that just left fullscreen) are not promoted
+                // onto a tile: promoting them un-maximizes/moves them to the tile centre and zooms
+                // the camera onto a screen-sized tile. They stay where they are and are simply
+                // raised above the canvas while focused.
+                if (NativeMethods.IsZoomed(it.Hwnd)) return false;
+                if (CoversMostOfMonitor(it.Hwnd)) return false;
+            }
         }
         catch { }
         int cloaked = 0;
         NativeMethods.DwmGetWindowAttribute(it.Hwnd, NativeMethods.DWMWA_CLOAKED, out cloaked, sizeof(int));
         if (cloaked != 0) return false; // hidden workspace / other virtual desktop
         return true;
+    }
+
+    /// <summary>True for windows covering (almost) the whole monitor: borderless-fullscreen
+    /// games/apps and windows sized like the screen. Normal large windows (e.g. 1857x1004 on a
+    /// 1920x1080 monitor) stay below this bound and are still promoted normally.</summary>
+    private static bool CoversMostOfMonitor(IntPtr hwnd)
+    {
+        if (!NativeMethods.GetWindowRect(hwnd, out NativeMethods.RECT r)) return false;
+        int w = r.Right - r.Left, h = r.Bottom - r.Top;
+        if (w <= 0 || h <= 0) return false;
+        IntPtr mon = NativeMethods.MonitorFromWindow(hwnd, NativeMethods.MONITOR_DEFAULTTONEAREST);
+        if (mon == IntPtr.Zero) return false;
+        var mi = new NativeMethods.MONITORINFO { cbSize = Marshal.SizeOf<NativeMethods.MONITORINFO>() };
+        if (!NativeMethods.GetMonitorInfo(mon, ref mi)) return false;
+        NativeMethods.RECT m = mi.rcMonitor;
+        int mw = m.Right - m.Left, mh = m.Bottom - m.Top;
+        if (mw <= 0 || mh <= 0) return false;
+        return w >= mw * 95 / 100 && h >= mh * 95 / 100;
     }
 
     private Vector2 TileScreenCenter(WindowItem it) =>

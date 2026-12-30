@@ -2377,6 +2377,10 @@ internal sealed partial class OverlayForm : Form
         RefreshVisiblePins();
         RefreshVisibleStandIns();
         RefreshVisibleWidgets();
+        // The always-open desktop opens the canvas before the rescan timer has built the tile
+        // list; framing an empty list left the camera at its default (centre 0,0 at zoom 1) and
+        // the canvas never zoomed to its tiles afterwards.
+        if (_items.Count == 0) BuildItems();
         _renderDirty = true;
         _lastRenderTicks = 0;
 
@@ -3914,8 +3918,9 @@ internal sealed partial class OverlayForm : Form
         IntPtr fg = NativeMethods.GetForegroundWindow();
         IntPtr root = fg != IntPtr.Zero ? NativeMethods.GetAncestor(fg, NativeMethods.GA_ROOT) : IntPtr.Zero;
         if (root == IntPtr.Zero) root = fg;
-        bool pause = AppTheme.PauseFullscreenCaptures && root != IntPtr.Zero && root != Handle &&
-                     IsFullscreenAppWindow(root) && !IsFullRateWindow(root);
+        bool fullscreenOrCovers = root != IntPtr.Zero && root != Handle &&
+            (IsFullscreenAppWindow(root) || (!NativeMethods.IsZoomed(root) && CoversMostOfMonitor(root)));
+        bool pause = AppTheme.PauseFullscreenCaptures && fullscreenOrCovers && !IsFullRateWindow(root);
         if (pause == _pauseCapturesForFullscreen) return;
         _pauseCapturesForFullscreen = pause;
         try
